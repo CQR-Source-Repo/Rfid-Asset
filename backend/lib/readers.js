@@ -6,7 +6,21 @@ const db = require('../db');
 const { isoSql } = require('./rfidTime');
 
 const READER_TYPES = new Set(['IR-Reader', '4-Port Reader']);
-const MODES = new Set(['IN', 'OUT', 'MONITORING']);
+const MODES = new Set(['IN', 'OUT', 'MONITORING', 'IN/OUT']);
+const ANTENNA_ROLES = new Set(['IN', 'OUT', 'NONE']);
+
+/** 'in / out' -> 'IN/OUT'. */
+function normalizeMode(value) {
+  return String(value).trim().toUpperCase().replace(/\s+/g, '');
+}
+
+/** IN | OUT | NONE, '' -> NONE; null for anything else. */
+function normalizeRole(value) {
+  if (value === null || value === undefined) return 'NONE';
+  const role = String(value).trim().toUpperCase();
+  if (role === '') return 'NONE';
+  return ANTENNA_ROLES.has(role) ? role : null;
+}
 
 const READER_SELECT = `SELECT r.*, ${isoSql('r.last_seen')} AS last_seen_iso FROM readers r`;
 
@@ -46,6 +60,7 @@ function serializeAntenna(row) {
     txPower: row.tx_power,
     rxSensitivity: row.rx_sensitivity,
     enabled: Boolean(row.enabled),
+    role: normalizeRole(row.role) || 'NONE',
   };
 }
 
@@ -77,7 +92,7 @@ function serializeReader(row, antennas = []) {
   };
 }
 
-const ANTENNA_COLUMNS = 'id, reader_id, number, tx_power, rx_sensitivity, enabled';
+const ANTENNA_COLUMNS = 'id, reader_id, number, tx_power, rx_sensitivity, enabled, role';
 
 async function getAntennasForReader(readerId, conn = db) {
   const [rows] = await conn.query(
@@ -156,9 +171,9 @@ async function parseReaderSaveBody(body, { isCreate }) {
   }
 
   const modeRaw = pick(body, 'mode', 'mode');
-  const mode = modeRaw !== undefined ? String(modeRaw).trim().toUpperCase() : (isCreate ? 'IN' : undefined);
+  const mode = modeRaw !== undefined && modeRaw !== null ? normalizeMode(modeRaw) : (isCreate ? 'IN' : undefined);
   if (mode !== undefined && !MODES.has(mode)) {
-    return invalid('Mode must be IN, OUT, or MONITORING.', 'mode');
+    return invalid('Mode must be IN, OUT, MONITORING, or IN/OUT.', 'mode');
   }
 
   const antennaCount = toInt(pick(body, 'antennaCount', 'antenna_count'), isCreate ? 4 : undefined);
@@ -198,6 +213,10 @@ async function parseReaderSaveBody(body, { isCreate }) {
       if (rx !== undefined && !Number.isInteger(toInt(rx, 0))) {
         return invalid('Antenna rxSensitivity must be an integer.', 'antennas');
       }
+      const role = pick(a, 'role', 'role');
+      if (role !== undefined && role !== null && (typeof role === 'object' || normalizeRole(role) === null)) {
+        return invalid('Antenna assignment must be IN, OUT, or Disabled.', 'antennas');
+      }
     }
   }
 
@@ -233,7 +252,7 @@ async function rebuildAntennas(conn, readerId, antennaCount, antennasInput, defa
   );
 
   const [existing] = await conn.query(
-    'SELECT id, number, tx_power, rx_sensitivity, enabled FROM reader_antennas WHERE reader_id = ?',
+    'SELECT id, number, tx_power, rx_sensitivity, enabled, role FROM reader_antennas WHERE reader_id = ?',
     [readerId]
   );
   const byNumber = new Map(existing.map((a) => [a.number, a]));
@@ -261,18 +280,21 @@ async function rebuildAntennas(conn, readerId, antennaCount, antennasInput, defa
     const rxSensitivity = input ? toInt(pick(input, 'rxSensitivity', 'rx_sensitivity'), prevRx) : prevRx;
     const prevEnabled = prev ? Boolean(prev.enabled) : true;
     const enabled = input ? toBool(pick(input, 'enabled', 'enabled'), prevEnabled) : prevEnabled;
+    const prevRole = normalizeRole(prev?.role) || 'NONE';
+    const roleRaw = input ? pick(input, 'role', 'role') : undefined;
+    const role = roleRaw === undefined || roleRaw === null ? prevRole : normalizeRole(roleRaw) || prevRole;
 
     if (prev) {
       await conn.query(
-        'UPDATE reader_antennas SET tx_power = ?, rx_sensitivity = ?, enabled = ? WHERE id = ?',
-        [txPower, rxSensitivity, enabled ? 1 : 0, prev.id]
+        'UPDATE reader_antennas SET tx_power = ?, rx_sensitivity = ?, enabled = ?, role = ? WHERE id = ?',
+        [txPower, rxSensitivity, enabled ? 1 : 0, role, prev.id]
       );
     } else {
       await conn.query(
         `INSERT INTO reader_antennas
-           (reader_id, number, tx_power, rx_sensitivity, enabled)
-         VALUES (?, ?, ?, ?, ?)`,
-        [readerId, n, txPower, rxSensitivity, enabled ? 1 : 0]
+           (reader_id, number, tx_power, rx_sensitivity, enabled, role)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [readerId, n, txPower, rxSensitivity, enabled ? 1 : 0, role]
       );
     }
   }
@@ -293,4 +315,5 @@ module.exports = {
   rebuildAntennas,
   READER_TYPES,
   MODES,
+  ANTENNA_ROLES,
 };

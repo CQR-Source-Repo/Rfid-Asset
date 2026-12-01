@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "7a40075c-becb-49ab-a8e5-786bb21aed5f",
     "name": "RFID Asset — Android Mobile APIs",
-    "description": "Android handheld APIs.\n\n1. Run **Auth → Login** first (saves `accessToken` and `refreshToken`).\n2. Every other request uses Bearer `{{accessToken}}`.\n3. On 401, run **Auth → Refresh Token**.\n4. **Create Asset** saves the new id into `assetId`.\n\nAsset `status`: INVENTORIED | MISSING | UNTAGGED. `inventoryStatus`: inventory | missing.\nAttribute `fieldType`: TEXT | NUMBER | DATE | LIST (LIST includes `options`).",
+    "description": "Android handheld APIs.\n\n1. Run **Auth → Handheld Device Lookup** (GET /api/public/handheld-devices?deviceName=) to check the handheld is registered and active. No token.\n2. Run **Auth → Login** (POST /api/mobile/login with `deviceName`; saves `accessToken` and `refreshToken`). Tokens are bound to the device, and locations, assets and attributes are scoped to the user's privileges and the device's display fields.\n3. Every other request uses Bearer `{{accessToken}}`.\n4. On 401, run **Auth → Refresh Token**.\n5. **Create Asset** saves the new id into `assetId`.\n\nAsset `status`: INVENTORIED | MISSING | UNTAGGED. `inventoryStatus`: inventory | missing.\nAttribute `fieldType`: TEXT | NUMBER | DATE | LIST (LIST includes `options`).",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
     "_exporter_id": "44739241",
     "_collection_link": "https://go.postman.co/collection/44739241-7a40075c-becb-49ab-a8e5-786bb21aed5f?source=collection_link"
@@ -11,6 +11,102 @@
     {
       "name": "Auth",
       "item": [
+        {
+          "name": "Handheld Device Lookup",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 lookup', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.property('available');",
+                  "  pm.expect(body).to.have.property('deviceName');",
+                  "  pm.expect(body.available).to.eql(body.status);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/public/handheld-devices?deviceName={{deviceName}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "public", "handheld-devices"],
+              "query": [{ "key": "deviceName", "value": "{{deviceName}}" }]
+            },
+            "description": "Public. Exact device name. 200 with available true and the stored deviceName when the handheld is registered and active. 200 with available false when the name is unknown or inactive. 400 when deviceName is missing."
+          },
+          "response": []
+        },
+        {
+          "name": "Handheld Device Lookup - not available (expect 200)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('not available', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.available).to.eql(false);",
+                  "  pm.expect(body.status).to.eql(false);",
+                  "  pm.expect(body.message).to.eql('Device is not available');",
+                  "  pm.expect(body.deviceName).to.eql('Unknown Device 999');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/public/handheld-devices?deviceName=Unknown Device 999",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "public", "handheld-devices"],
+              "query": [{ "key": "deviceName", "value": "Unknown Device 999" }]
+            },
+            "description": "Public. Unknown or inactive deviceName. Expect 200, available false, message \"Device is not available\"."
+          },
+          "response": []
+        },
+        {
+          "name": "Handheld Device Lookup - missing name (expect 400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400 deviceName is required', function () {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(pm.response.json().message).to.eql('deviceName is required');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/public/handheld-devices",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "public", "handheld-devices"]
+            },
+            "description": "Public. deviceName query parameter is required. Expect 400."
+          },
+          "response": []
+        },
         {
           "name": "Login",
           "event": [
@@ -41,20 +137,122 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"username\": \"administrator\",\n  \"password\": \"admin\"\n}"
+              "raw": "{\n  \"username\": \"administrator\",\n  \"password\": \"admin\",\n  \"deviceName\": \"{{deviceName}}\"\n}"
             },
             "url": {
-              "raw": "{{baseUrl}}/api/auth/login",
+              "raw": "{{baseUrl}}/api/mobile/login",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
                 "api",
-                "auth",
+                "mobile",
                 "login"
               ]
             },
-            "description": "Public. Returns `user`, `accessToken`, `refreshToken`. Saves both tokens to collection variables."
+            "description": "Public. `deviceName` is mandatory and must be registered (and active) on the web Handheld Devices page, otherwise 403 `DEVICE_NOT_REGISTERED`. Returns `user`, `device`, `accessToken`, `refreshToken` (tokens are bound to the device). Saves both tokens to collection variables."
+          },
+          "response": []
+        },
+        {
+          "name": "Login - device not registered (expect 403)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"403 DEVICE_NOT_REGISTERED\", function () {",
+                  "  pm.response.to.have.status(403);",
+                  "  pm.expect(pm.response.json().code).to.eql(\"DEVICE_NOT_REGISTERED\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"administrator\",\n  \"password\": \"admin\",\n  \"deviceName\": \"Unknown Device 999\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/mobile/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mobile",
+                "login"
+              ]
+            },
+            "description": "Negative test. Valid credentials but a deviceName that is not registered (or is inactive) on the web Handheld Devices page. Expect 403 with code DEVICE_NOT_REGISTERED and message \"Device not registered\". No token is issued."
+          },
+          "response": []
+        },
+        {
+          "name": "Login - missing deviceName (expect 400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 deviceName is required\", function () {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(pm.response.json().message).to.eql(\"deviceName is required\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"administrator\",\n  \"password\": \"admin\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/mobile/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mobile",
+                "login"
+              ]
+            },
+            "description": "Negative test. deviceName is mandatory for Android login. Expect 400 \"deviceName is required\"."
           },
           "response": []
         },
@@ -155,6 +353,53 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "Register Device (retired - expect 410)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"410 register retired\", function () {",
+                  "  pm.response.to.have.status(410);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"deviceName\": \"{{deviceName}}\",\n  \"platform\": \"android\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/mobile/register",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mobile",
+                "register"
+              ]
+            },
+            "description": "Retired. Devices are registered only on the web Handheld Devices page; Android must use Login with a registered deviceName. Needs a device-bound access token (run Login first); returns 410 REGISTER_RETIRED."
+          },
+          "response": []
         }
       ]
     },
@@ -244,7 +489,7 @@
                 "locations"
               ]
             },
-            "description": "Returns `{ status, list, tree }`. Requires access token."
+            "description": "Returns { status, list, tree } with only the locations the logged-in user may see (including sub-locations). An allowed location whose parent is not allowed appears as a top-level node. Requires the device-bound access token from Login."
           },
           "response": []
         },
@@ -264,7 +509,8 @@
                 "locations",
                 "list"
               ]
-            }
+            },
+            "description": "Flat list of the locations the user may see. Requires the device-bound access token."
           },
           "response": []
         },
@@ -284,7 +530,8 @@
                 "locations",
                 "tree"
               ]
-            }
+            },
+            "description": "Tree of the locations the user may see. Requires the device-bound access token."
           },
           "response": []
         },
@@ -310,7 +557,46 @@
                 }
               ]
             },
-            "description": "Assets at that location including sub-locations."
+            "description": "Assets at that location (including sub-locations) that the user may see (location, asset type and attribute-value privileges). Asset attributes are limited to the device display fields. 403 if the location is outside the user privileges."
+          },
+          "response": []
+        },
+        {
+          "name": "Assets at Location - not allowed (expect 403)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"403 location not allowed\", function () {",
+                  "  pm.response.to.have.status(403);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/public/locations?location={{forbiddenLocationId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "public",
+                "locations"
+              ],
+              "query": [
+                {
+                  "key": "location",
+                  "value": "{{forbiddenLocationId}}"
+                }
+              ]
+            },
+            "description": "Negative test for a restricted user. Set forbiddenLocationId to a location outside the logged-in user's location privileges. Expect 403 \"Location not allowed for this user\"."
           },
           "response": []
         },
@@ -387,6 +673,41 @@
               ]
             },
             "description": "CREATE inserts (or updates when the serial exists). Anything else updates by numeric id, then by serial.\n\nReturns `{ inventoriedCount, missingCount, newlyTaggedAssets: [{ id, serverId, serial, name }], errors: [{ id, serial, message }], lastSyncTime }`.\n\nlastSyncTime is the time of this sync in India time (IST), format YYYY-MM-DD HH:MM:SS."
+          },
+          "response": []
+        },
+        {
+          "name": "Scan Tags at Location",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"locationId\": {{locationId}},\n  \"lastSeenAt\": 1759040000000,\n  \"tags\": [\n    \"E28000000000000000000001\",\n    { \"rfid\": \"E28000000000000000000002\", \"lastSeenAt\": 1759040005000 },\n    \"E28000000000000000000099\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/mobile/tags/scan",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "mobile",
+                "tags",
+                "scan"
+              ]
+            },
+            "description": "Send tags read at one location (1-500, tag string or { rfid, lastSeenAt }).\n\nTag on an asset: last seen updated; the asset is moved to locationId when it is elsewhere; a missing asset becomes in inventory. Tag on no asset: stored in Unassigned Tags (source `handheld reader`, reader = device name, location, last seen).\n\nReturns `{ received, assigned, moved, found, lastSeenUpdated, queued, updatedQueued, skipped: [{ rfid, reason }], location: { id, name }, lastSyncTime }`.\n\nErrors: 400 locationId / tags missing, 403 location not allowed or no modify permission, 404 location not found."
           },
           "response": []
         }
@@ -775,42 +1096,6 @@
           "response": []
         }
       ]
-    },
-    {
-      "name": "Device register",
-      "item": [
-        {
-          "name": "Device register",
-          "request": {
-            "method": "POST",
-            "header": [],
-            "body": {
-              "mode": "raw",
-              "raw": "{ \"deviceName\": \"Warehouse Handheld 3\", \"platform\": \"android\" }",
-              "options": {
-                "raw": {
-                  "language": "json"
-                }
-              }
-            },
-            "url": {
-              "raw": "https://testrfidasset.2cqr.in/api/mobile/register",
-              "protocol": "https",
-              "host": [
-                "testrfidasset",
-                "2cqr",
-                "in"
-              ],
-              "path": [
-                "api",
-                "mobile",
-                "register"
-              ]
-            }
-          },
-          "response": []
-        }
-      ]
     }
   ],
   "auth": {
@@ -859,6 +1144,10 @@
     {
       "key": "since",
       "value": "2026-01-01T00:00:00Z"
+    },
+    {
+      "key": "forbiddenLocationId",
+      "value": "2"
     }
   ]
 }

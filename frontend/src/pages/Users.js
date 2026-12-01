@@ -430,12 +430,23 @@ function AssetPrivilegePicker({ current, onClose, onSave, assetTypes = [] }) {
 
   const addEntry = () => {
     if (!selectedAttr) return;
-    const values = isListAttr ? selVals : [selVal];
-    const fresh = values
-      .map((v) => String(v).trim())
-      .filter((v) => v && !hasEntry(selectedAttr.id, v))
-      .map((v) => ({ attribute_id: selectedAttr.id, attribute_name: selectedAttr.name, value: v }));
-    if (fresh.length) setEntries([...entries, ...fresh]);
+    const values = (isListAttr ? selVals : [selVal]).map((v) => String(v).trim()).filter(Boolean);
+    const sameAttr = (e) => String(e.attribute_id) === String(selectedAttr.id);
+    if (!values.length) {
+      // Value is optional: add the attribute alone (any value); it replaces earlier values of that attribute.
+      setEntries([
+        ...entries.filter((e) => !sameAttr(e)),
+        { attribute_id: selectedAttr.id, attribute_name: selectedAttr.name, value: '' },
+      ]);
+    } else {
+      const fresh = values
+        .filter((v) => !hasEntry(selectedAttr.id, v))
+        .map((v) => ({ attribute_id: selectedAttr.id, attribute_name: selectedAttr.name, value: v }));
+      // Adding specific values replaces an attribute-only (any value) entry.
+      if (fresh.length) {
+        setEntries([...entries.filter((e) => !(sameAttr(e) && !String(e.value).trim())), ...fresh]);
+      }
+    }
     setSelAttr('');
     setSelVal('');
     setSelVals([]);
@@ -462,8 +473,9 @@ function AssetPrivilegePicker({ current, onClose, onSave, assetTypes = [] }) {
       <div className="modal asset-priv-modal">
         <h2 style={{ fontSize: 15, marginBottom: 4 }}>Attribute based Asset Privilege</h2>
         <p style={{ fontSize: 12, color: '#888', marginBottom: 16 }}>
-          Select an attribute and its value(s). List attributes accept multiple values — an asset matches if it has any of them.
-          Assets must match every attribute listed.
+          Select an attribute and, optionally, its value(s). Without a value the attribute is added for any value.
+          List attributes accept multiple values — an asset matches if it has any of them.
+          Assets must match every attribute that has a value.
         </p>
 
         <div className="asset-priv-add-row">
@@ -506,7 +518,7 @@ function AssetPrivilegePicker({ current, onClose, onSave, assetTypes = [] }) {
               <input
                 value={selVal}
                 onChange={e => setSelVal(e.target.value)}
-                placeholder="Enter value"
+                placeholder="Value (optional)"
                 type={selectedAttr.attr_type === 'double' ? 'number' : selectedAttr.attr_type === 'date' ? 'date' : 'text'}
                 aria-label="Attribute value"
               />
@@ -517,7 +529,7 @@ function AssetPrivilegePicker({ current, onClose, onSave, assetTypes = [] }) {
             type="button"
             className="btn btn-secondary btn-sm asset-priv-add-btn"
             onClick={addEntry}
-            disabled={!selAttr || (isListAttr ? !selVals.length : !selVal)}
+            disabled={!selAttr}
           >
             {isListAttr && selVals.length > 1 ? `Add ${selVals.length} Values` : 'Add Attribute'}
           </button>
@@ -543,8 +555,8 @@ function AssetPrivilegePicker({ current, onClose, onSave, assetTypes = [] }) {
                     <td style={{ padding: '7px 12px' }}>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                         {g.items.map((e) => (
-                          <span key={e.value} className="asset-priv-chip">
-                            {e.value}
+                          <span key={e.value || '__any__'} className="asset-priv-chip">
+                            {e.value || 'Any value'}
                             {g.items.length > 1 && (
                               <button type="button" onClick={() => removeEntry(e)} aria-label={`Remove ${e.value}`}>×</button>
                             )}
@@ -718,7 +730,10 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
       if (!groups.has(key)) groups.set(key, { name: e.attribute_name, values: [] });
       groups.get(key).values.push(e.value);
     });
-    return [...groups.values()].map((g) => `${g.name}=${g.values.join(' / ')}`).join(', ');
+    return [...groups.values()].map((g) => {
+      const vals = g.values.filter((v) => String(v ?? '').trim());
+      return vals.length ? `${g.name}=${vals.join(' / ')}` : `${g.name} (any value)`;
+    }).join(', ');
   };
 
   const assetTypePrivLabel = (val) => {
@@ -932,8 +947,8 @@ function UserDetail({ user, locations, assetTypes, onEdit, onDelete }) {
     if (typeof arr === 'string') { try { arr = JSON.parse(arr); } catch { return allLabel; } }
     if (!arr || !arr.length) return allLabel;
     if (items) return arr.map((id) => items.find((i) => Number(i.id) === Number(id))?.name || id).join(', ');
-    // attribute-based
-    return arr.map(e => `${e.attribute_name}=${e.value}`).join(', ');
+    // attribute-based (value is optional)
+    return arr.map(e => (e.value ? `${e.attribute_name}=${e.value}` : `${e.attribute_name} (any value)`)).join(', ');
   };
 
   return (
@@ -1060,7 +1075,7 @@ export default function Users() {
       if (typeof arr === 'string') { try { arr = JSON.parse(arr); } catch { return allLabel; } }
       if (!arr || !arr.length) return allLabel;
       if (items) return arr.map((id) => items.find((i) => Number(i.id) === Number(id))?.name || id).join(', ');
-      return arr.map(e => `${e.attribute_name}=${e.value}`).join(', ');
+      return arr.map(e => (e.value ? `${e.attribute_name}=${e.value}` : `${e.attribute_name} (any value)`)).join(', ');
     };
 
     return (

@@ -97,6 +97,109 @@ async function login(req, res) {
   });
 }
 
+/** Active registered handheld device by name (case-sensitive, trimmed), or null. */
+async function findRegisteredDeviceByName(deviceName) {
+  const [rows] = await db.query(
+    `SELECT id, name, platform FROM handheld_devices
+     WHERE BINARY TRIM(name) = BINARY ? AND is_active = 1 LIMIT 1`,
+    [deviceName]
+  );
+  return rows[0] || null;
+}
+
+/** Active registered handheld device by id, or null. */
+async function findRegisteredDeviceById(deviceId) {
+  const [rows] = await db.query(
+    'SELECT id, name, platform FROM handheld_devices WHERE id = ? AND is_active = 1 LIMIT 1',
+    [deviceId]
+  );
+  return rows[0] || null;
+}
+
+function deviceNotRegistered(res) {
+  return res.status(403).json({
+    status: false,
+    code: 'DEVICE_NOT_REGISTERED',
+    message: 'Device not registered',
+  });
+}
+
+/**
+ * POST /api/mobile/login
+ * Android login: username, password and deviceName are required. The device must be
+ * registered (and active) in Handheld Devices. Tokens are bound to that device.
+ */
+async function mobileLogin(req, res) {
+  const { username, password } = req.body || {};
+  const deviceName = String(req.body?.deviceName ?? req.body?.device_name ?? '').trim();
+
+  if (!username || !password) {
+    return res.status(400).json({
+      status: false,
+      message: 'Username and password are required',
+    });
+  }
+  if (!deviceName) {
+    return res.status(400).json({
+      status: false,
+      message: 'deviceName is required',
+    });
+  }
+
+  const [rows] = await db.query(
+    `SELECT ${AUTH_USER_SELECT}, password_hash FROM users WHERE username = ? LIMIT 1`,
+    [username.trim()]
+  );
+
+  if (!rows.length) {
+    await audit.log('Login Failure', 'Login Failure', `User ${username} mobile login failed — user not found`, username);
+    return res.status(401).json({ status: false, message: 'Invalid username or password' });
+  }
+
+  const user = rows[0];
+  const valid = await bcrypt.compare(password, user.password_hash);
+  if (!valid) {
+    await audit.log('Login Failure', 'Login Failure', `User ${username} mobile login failed — wrong password`, username, user.id);
+    return res.status(401).json({ status: false, message: 'Invalid username or password' });
+  }
+
+  // Checked after credentials so the device registry is not exposed to anonymous callers.
+  const device = await findRegisteredDeviceByName(deviceName);
+  if (!device) {
+    await audit.log(
+      'Login Failure',
+      'Login Failure',
+      `User ${username} mobile login failed — device "${deviceName}" not registered`,
+      username,
+      user.id
+    );
+    return deviceNotRegistered(res);
+  }
+
+  const accessToken = generateAccessToken(user, device);
+  const refreshToken = generateRefreshToken(user, device);
+  const expiresAt = getRefreshTokenExpiryDate();
+
+  await refreshTokenService.saveRefreshToken(user.id, refreshToken, expiresAt);
+  await db.query('INSERT INTO login_logs (user_id, username) VALUES (?, ?)', [user.id, user.username]);
+  await audit.log(
+    'Login',
+    'User Logged In',
+    `User ${username} signed in from handheld "${device.name}"`,
+    username,
+    user.id
+  );
+
+  return res.json({
+    status: true,
+    message: 'Login successful',
+    user: toAuthUser(user),
+    device: { id: device.id, name: device.name, platform: device.platform },
+    accessToken,
+    refreshToken,
+  });
+}
+
 /**
  * POST /api/auth/refresh-token
  * Validates refresh JWT + DB session; rotates refresh token; returns new access token.
@@ -144,10 +247,21 @@ async function refreshToken(req, res) {
   }
 
   const user = users[0];
-  const accessToken = generateAccessToken(user);
+
+  // Device-bound (Android) sessions: the device must still be registered and active.
+  let device = null;
+  if (decoded.deviceId) {
+    device = await findRegisteredDeviceById(decoded.deviceId);
+    if (!device) {
+      await refreshTokenService.revokeById(session.id);
+      return deviceNotRegistered(res);
+    }
+  }
+
+  const accessToken = generateAccessToken(user, device);
 
   // Rotate refresh token (enterprise best practice)
-  const newRefreshToken = generateRefreshToken(user);
+  const newRefreshToken = generateRefreshToken(user, device);
   const expiresAt = getRefreshTokenExpiryDate();
   await refreshTokenService.revokeById(session.id);
   await refreshTokenService.saveRefreshToken(user.id, newRefreshToken, expiresAt);
@@ -215,6 +329,7 @@ async function protectedSample(req, res) {
 
 module.exports = {
   login,
+  mobileLogin,
   refreshToken,
   logout,
   me,

@@ -42,6 +42,10 @@ async function verifyToken(req, res, next) {
       username: decoded.username,
       profile_type: decoded.profile_type,
     };
+    if (decoded.deviceId) {
+      req.user.deviceId = decoded.deviceId;
+      req.user.deviceName = decoded.deviceName;
+    }
     return next();
   } catch (err) {
     if (err.name === 'TokenExpiredError') {

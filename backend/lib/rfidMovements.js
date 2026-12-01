@@ -29,11 +29,13 @@ function shouldLogRfidTagMovement(previousTag, nextTag) {
   return normalizeRfidTag(previousTag) !== next;
 }
 
-async function insertRfidTagMovement(executor, assetId, locationId) {
+/** movedAtMs: epoch milliseconds of the movement; defaults to now. */
+async function insertRfidTagMovement(executor, assetId, locationId, movedAtMs = null) {
   if (!assetId || !locationId) return;
   await executor.query(
-    'INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes) VALUES (?, ?, ?, ?)',
-    [assetId, locationId, locationId, RFID_TAG_MOVEMENT_NOTE]
+    `INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes, moved_at)
+     VALUES (?, ?, ?, ?, COALESCE(FROM_UNIXTIME(? / 1000), CURRENT_TIMESTAMP))`,
+    [assetId, locationId, locationId, RFID_TAG_MOVEMENT_NOTE, movedAtMs]
   );
 }
 

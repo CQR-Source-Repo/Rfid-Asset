@@ -6,19 +6,26 @@ const { assertAssetInScope } = require('../lib/userAuthz');
 const { requireModify } = require('../middleware/requireAuthz');
 const { shouldLogRfidTagMovement, insertRfidTagMovement } = require('../lib/rfidMovements');
 const { withTransaction } = require('../lib/importHelpers');
+const { isoSql } = require('../lib/rfidTime');
+
+// last_seen_at is local time (DATETIME(3)); returned as ISO 8601 with the local offset.
+const FROM_SQL = `
+  FROM unassigned_tags ut
+  LEFT JOIN zones z ON z.id = ut.zone_id
+  LEFT JOIN locations l ON l.id = ut.location_id`;
 
 const SELECT_SQL = `
   SELECT ut.id, ut.tag_value, ut.source, ut.reader_id, ut.zone_id, z.name AS zone_name,
-         ut.notes, ut.created_at
-  FROM unassigned_tags ut
-  LEFT JOIN zones z ON z.id = ut.zone_id`;
+         ut.location_id, l.name AS location_name,
+         ut.notes, ut.created_at, ${isoSql('ut.last_seen_at')} AS last_seen_at
+  ${FROM_SQL}`;
 
 function parseId(param) {
   const id = parseInt(param, 10);
   return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-// GET all unassigned tags (optional search, zone_id)
+// GET all unassigned tags (optional search, zone_id, location_id)
 router.get('/', async (req, res, next) => {
   try {
     const search = (req.query.search || '').trim();
@@ -28,10 +35,17 @@ router.get('/', async (req, res, next) => {
     if (search) {
       conditions.push(
         '(ut.tag_value LIKE ? OR IFNULL(ut.source, "") LIKE ? OR IFNULL(ut.reader_id, "") LIKE ? ' +
-        'OR IFNULL(ut.notes, "") LIKE ? OR IFNULL(z.name, "") LIKE ?)'
+        'OR IFNULL(ut.notes, "") LIKE ? OR IFNULL(z.name, "") LIKE ? OR IFNULL(l.name, "") LIKE ?)'
       );
       const like = `%${search}%`;
-      params.push(like, like, like, like, like);
+      params.push(like, like, like, like, like, like);
+    }
+
+    if (req.query.location_id !== undefined && req.query.location_id !== '') {
+      const locationId = parseId(req.query.location_id);
+      if (locationId == null) return res.status(400).json({ message: 'Invalid location_id' });
+      conditions.push('ut.location_id = ?');
+      params.push(locationId);
     }
 
     if (req.query.zone_id !== undefined && req.query.zone_id !== '') {
@@ -42,7 +56,7 @@ router.get('/', async (req, res, next) => {
     }
 
     const where = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
-    const orderBy = ' ORDER BY ut.created_at DESC, ut.id DESC';
+    const orderBy = ' ORDER BY ut.last_seen_at DESC, ut.created_at DESC, ut.id DESC';
 
     // Without page+limit, return a plain array (used by the asset form RFID picker)
     if (req.query.page === undefined || req.query.limit === undefined) {
@@ -54,7 +68,7 @@ router.get('/', async (req, res, next) => {
     const pageSize = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 25));
 
     const [[{ total }]] = await db.query(
-      `SELECT COUNT(*) AS total FROM unassigned_tags ut LEFT JOIN zones z ON z.id = ut.zone_id${where}`,
+      `SELECT COUNT(*) AS total ${FROM_SQL}${where}`,
       params
     );
     const [rows] = await db.query(

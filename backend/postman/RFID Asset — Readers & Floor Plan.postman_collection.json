@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "c3dadc9d-41a6-4851-9b7d-837125a3a25c",
     "name": "RFID Asset — Readers & Floor Plan",
-    "description": "Reader catalogs, Readers and the RFID middleware APIs (tag reads, reader status, RFID dashboard, floor plans, service).\n\n**Authentication**\n1. Set the collection variable `apiKey` to the server's RFID API key (`RFID_API_KEYS` in backend/.env).\n2. Every request sends it as the header `X-Auth-Token: {{apiKey}}`; no login is needed.\n3. A wrong key returns 401 { status: false, message: \"Invalid X-Auth-Token\" }.\n4. Requests without X-Auth-Token still accept a web-app Bearer token (Auth → Login saves `accessToken`).\n\nCreate requests save returned ids into collection variables (readerId, readerName, floorPlanId…).\n\nRFID middleware endpoints return { status, message, data }; timestamps are ISO 8601 with milliseconds and +00:00.",
+    "description": "Reader catalogs, Readers and the RFID middleware APIs (tag reads, reader status, RFID dashboard, floor plans, service).\n\n**Authentication**\n1. Set the collection variable `apiKey` to the server's RFID API key (`RFID_API_KEYS` in backend/.env).\n2. Every request sends it as the header `X-Auth-Token: {{apiKey}}`; no login is needed.\n3. A wrong key returns 401 { status: false, message: \"Invalid X-Auth-Token\" }.\n4. Requests without X-Auth-Token still accept a web-app Bearer token (Auth → Login saves `accessToken`).\n\nCreate requests save returned ids into collection variables (readerId, readerName, floorPlanId…).\n\nRFID middleware endpoints return { status, message, data }; timestamps are ISO 8601 with milliseconds and the server offset +05:30 (IST). Incoming timestamps may use any offset (Z, +00:00, +05:30); a timestamp without an offset is read as IST.\n\n**Changes — 12 Oct 2026 (IN/OUT mode)**\n- Reader mode accepts `IN/OUT` (POST/PUT /api/readers).\n- Every antenna has `role`: IN | OUT | NONE (\"\" = NONE). Omitted role keeps the saved value; new antennas default to NONE; never returned as null.\n- POST /api/tag-reads accepts `mode: \"IN/OUT\"`.\n- New: GET /api/tag-presence?readerId= (Inside / Outside per EPC).\n- RFID timestamps are stored and returned in IST (+05:30) instead of UTC.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
     "_exporter_id": "44739241",
     "_collection_link": "https://go.postman.co/collection/44739241-c3dadc9d-41a6-4851-9b7d-837125a3a25c?source=collection_link"
@@ -294,7 +294,7 @@
     },
     {
       "name": "Readers",
-      "description": "All responses use the envelope { status, message, data }. Errors: { status: false, message, data: null }; validation errors return data: { field }.\n\nReader object: id, name, readerType, ipAddress, port, enabled, mode, antennaCount, txPower, sameTxPower, readDuration, itemSeen, itemSeenEnabled, itemIn, itemOut, status, connectionStatus, lastSeen, tagsReadCount, error, antennas[{ number, txPower, rxSensitivity, enabled }].\n\nRuntime fields (status, connectionStatus, lastSeen, tagsReadCount, error) are read-only.",
+      "description": "All responses use the envelope { status, message, data }. Errors: { status: false, message, data: null }; validation errors return data: { field }.\n\nReader object: id, name, readerType, ipAddress, port, enabled, mode, antennaCount, txPower, sameTxPower, readDuration, itemSeen, itemSeenEnabled, itemIn, itemOut, status, connectionStatus, lastSeen, tagsReadCount, error, antennas[{ number, txPower, rxSensitivity, enabled, role }].\n\nRuntime fields (status, connectionStatus, lastSeen, tagsReadCount, error) are read-only.\n\nmode: IN | OUT | MONITORING | IN/OUT (stored and returned with the slash).\nantennas[].role: IN | OUT | NONE — on a 4-Port Reader in IN/OUT mode the antenna that reads the tag decides the event (NONE = no event). Case-insensitive, stored upper case, \"\" = NONE. Saved for every mode. Omitted → saved value kept (new antenna → NONE). Always returned, never null.",
       "item": [
         {
           "name": "List readers",
@@ -357,14 +357,14 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Dock-01\",\n  \"readerType\": \"IR-Reader\",\n  \"ipAddress\": \"192.168.1.50\",\n  \"port\": 2022,\n  \"enabled\": true,\n  \"mode\": \"IN\",\n  \"antennaCount\": 4,\n  \"txPower\": 30,\n  \"sameTxPower\": false,\n  \"readDuration\": 1000,\n  \"itemSeen\": 20000,\n  \"itemSeenEnabled\": true,\n  \"itemIn\": 20000,\n  \"itemOut\": 20000,\n  \"antennas\": [\n    {\n      \"number\": 1,\n      \"txPower\": 30,\n      \"rxSensitivity\": -70,\n      \"enabled\": true\n    },\n    {\n      \"number\": 2,\n      \"txPower\": 30,\n      \"rxSensitivity\": -70,\n      \"enabled\": true\n    },\n    {\n      \"number\": 3,\n      \"txPower\": 30,\n      \"rxSensitivity\": -70,\n      \"enabled\": false\n    },\n    {\n      \"number\": 4,\n      \"txPower\": 28,\n      \"rxSensitivity\": -70,\n      \"enabled\": true\n    }\n  ]\n}",
+              "raw": "{\n  \"name\": \"Dock-01\",\n  \"readerType\": \"IR-Reader\",\n  \"ipAddress\": \"192.168.1.50\",\n  \"port\": 2022,\n  \"enabled\": true,\n  \"mode\": \"IN\",\n  \"antennaCount\": 4,\n  \"txPower\": 30,\n  \"sameTxPower\": false,\n  \"readDuration\": 1000,\n  \"itemSeen\": 20000,\n  \"itemSeenEnabled\": true,\n  \"itemIn\": 20000,\n  \"itemOut\": 20000,\n  \"antennas\": [\n    {\n      \"number\": 1,\n      \"txPower\": 30,\n      \"rxSensitivity\": -70,\n      \"enabled\": true,\n      \"role\": \"NONE\"\n    },\n    {\n      \"number\": 2,\n      \"txPower\": 30,\n      \"rxSensitivity\": -70,\n      \"enabled\": true,\n      \"role\": \"NONE\"\n    },\n    {\n      \"number\": 3,\n      \"txPower\": 30,\n      \"rxSensitivity\": -70,\n      \"enabled\": false,\n      \"role\": \"NONE\"\n    },\n    {\n      \"number\": 4,\n      \"txPower\": 28,\n      \"rxSensitivity\": -70,\n      \"enabled\": true,\n      \"role\": \"NONE\"\n    }\n  ]\n}",
               "options": {
                 "raw": {
                   "language": "json"
                 }
               }
             },
-            "description": "201 \"Reader created\" → data = full reader.\n\n- name and ipAddress required (trimmed); name max 128, unique case-insensitive → 409 \"A reader named X already exists\"\n- readerType: IR-Reader | 4-Port Reader · mode: IN | OUT | MONITORING · port 1–65535 · antennaCount 1–32\n- Only the first antennaCount antennas are kept; sameTxPower=true saves txPower on every antenna\n- New readers start STOPPED / DISCONNECTED with tagsReadCount 0"
+            "description": "201 \"Reader created\" → data = full reader.\n\n- name and ipAddress required (trimmed); name max 128, unique case-insensitive → 409 \"A reader named X already exists\"\n- readerType: IR-Reader | 4-Port Reader · mode: IN | OUT | MONITORING | IN/OUT · port 1–65535 · antennaCount 1–32\n- Only the first antennaCount antennas are kept; sameTxPower=true saves txPower on every antenna\n- New readers start STOPPED / DISCONNECTED with tagsReadCount 0\n- antennas[].role: IN | OUT | NONE | \"\" (optional, default NONE); other values → 400 \"Antenna assignment must be IN, OUT, or Disabled.\"\n- Invalid mode → 400 \"Mode must be IN, OUT, MONITORING, or IN/OUT.\""
           },
           "response": [],
           "event": [
@@ -406,14 +406,14 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Dock-01\",\n  \"readerType\": \"4-Port Reader\",\n  \"ipAddress\": \"192.168.1.50\",\n  \"port\": 2022,\n  \"enabled\": true,\n  \"mode\": \"OUT\",\n  \"antennaCount\": 2,\n  \"txPower\": 28,\n  \"sameTxPower\": true,\n  \"readDuration\": 1000,\n  \"itemSeen\": 20000,\n  \"itemSeenEnabled\": true,\n  \"itemIn\": 20000,\n  \"itemOut\": 20000,\n  \"antennas\": [\n    {\n      \"number\": 1,\n      \"txPower\": 28,\n      \"rxSensitivity\": -70,\n      \"enabled\": true\n    },\n    {\n      \"number\": 2,\n      \"txPower\": 28,\n      \"rxSensitivity\": -72,\n      \"enabled\": false\n    }\n  ]\n}",
+              "raw": "{\n  \"name\": \"Dock-01\",\n  \"readerType\": \"4-Port Reader\",\n  \"ipAddress\": \"192.168.1.50\",\n  \"port\": 2022,\n  \"enabled\": true,\n  \"mode\": \"IN/OUT\",\n  \"antennaCount\": 4,\n  \"txPower\": 27,\n  \"sameTxPower\": true,\n  \"readDuration\": 1000,\n  \"itemSeen\": 20000,\n  \"itemSeenEnabled\": true,\n  \"itemIn\": 20000,\n  \"itemOut\": 15000,\n  \"antennas\": [\n    {\n      \"number\": 1,\n      \"txPower\": 27,\n      \"rxSensitivity\": -70,\n      \"enabled\": true,\n      \"role\": \"IN\"\n    },\n    {\n      \"number\": 2,\n      \"txPower\": 27,\n      \"rxSensitivity\": -70,\n      \"enabled\": true,\n      \"role\": \"OUT\"\n    },\n    {\n      \"number\": 3,\n      \"txPower\": 27,\n      \"rxSensitivity\": -70,\n      \"enabled\": false,\n      \"role\": \"NONE\"\n    },\n    {\n      \"number\": 4,\n      \"txPower\": 27,\n      \"rxSensitivity\": -70,\n      \"enabled\": false,\n      \"role\": \"NONE\"\n    }\n  ]\n}",
               "options": {
                 "raw": {
                   "language": "json"
                 }
               }
             },
-            "description": "200 \"Reader updated\" → data = full reader. Same validation as create. Runtime fields are never changed by this call. 404 unknown id · 409 duplicate name."
+            "description": "200 \"Reader updated\" → data = full reader. Same validation as create. Runtime fields are never changed by this call. 404 unknown id · 409 duplicate name.\n\n- Example: 4-Port Reader in IN/OUT mode — antenna 1 = IN, antenna 2 = OUT, 3–4 not assigned.\n- enabled is saved on every PUT (Start / Stop Inventory send enabled true / false).\n- An antenna sent without role keeps its saved role."
           },
           "response": []
         },
@@ -465,14 +465,47 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"reads\": [\n    {\n      \"epc\": \"E2801160600002048B2A1C1E\",\n      \"tid\": \"E2801160600002048B2A1C1E\",\n      \"antennaPort\": 1,\n      \"rssi\": -54,\n      \"readerName\": \"{{readerName}}\",\n      \"readerType\": \"IR-Reader\",\n      \"ipAddress\": \"192.168.1.50\",\n      \"mode\": \"IN\",\n      \"location\": \"\",\n      \"zoneName\": \"\",\n      \"previousZoneName\": \"\",\n      \"eventType\": \"IN\",\n      \"timestamp\": \"2026-09-30T09:52:11.123+00:00\"\n    }\n  ]\n}",
+              "raw": "{\n  \"reads\": [\n    {\n      \"epc\": \"E2801160600002048B2A1C1E\",\n      \"tid\": \"E2801160600002048B2A1C1E\",\n      \"antennaPort\": 1,\n      \"rssi\": -54,\n      \"readerName\": \"{{readerName}}\",\n      \"readerType\": \"IR-Reader\",\n      \"ipAddress\": \"192.168.1.50\",\n      \"mode\": \"IN\",\n      \"location\": \"\",\n      \"zoneName\": \"\",\n      \"previousZoneName\": \"\",\n      \"eventType\": \"IN\",\n      \"timestamp\": \"2026-09-30T09:52:11.123+05:30\"\n    }\n  ]\n}",
               "options": {
                 "raw": {
                   "language": "json"
                 }
               }
             },
-            "description": "200 \"Tag reads saved\" → data: { accepted, duplicates, assetsMatched, movementsLogged, unassignedTags, unknownReaders[] }\n\n- 1–100 reads per batch, otherwise 400\n- each read needs epc, tid, readerName, timestamp (ISO 8601)\n- eventType: IN | OUT | SEEN · mode (optional): IN | OUT | MONITORING\n- 400 errors name the field, e.g. data: { field: \"reads[0].epc\" }\n- Updates readers.tags_read_count / last_seen and the dashboard post counters"
+            "description": "200 \"Tag reads saved\" → data: { accepted, duplicates, assetsMatched, movementsLogged, unassignedTags, unknownReaders[] }\n\n- 1–100 reads per batch, otherwise 400\n- each read needs epc, tid, readerName, timestamp (ISO 8601)\n- eventType: IN | OUT | SEEN · mode (optional): IN | OUT | MONITORING | IN/OUT\n- 400 errors name the field, e.g. data: { field: \"reads[0].epc\" }\n- Updates readers.tags_read_count / last_seen and the dashboard post counters"
+          },
+          "response": []
+        },
+        {
+          "name": "Post tag reads (IN/OUT mode)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/tag-reads",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "tag-reads"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reads\": [\n    {\n      \"epc\": \"E200001\",\n      \"tid\": \"E200001\",\n      \"antennaPort\": 1,\n      \"rssi\": -42,\n      \"readerName\": \"{{readerName}}\",\n      \"readerType\": \"4-Port Reader\",\n      \"ipAddress\": \"192.168.1.50\",\n      \"mode\": \"IN/OUT\",\n      \"eventType\": \"IN\",\n      \"zoneName\": \"Gate\",\n      \"previousZoneName\": \"\",\n      \"timestamp\": \"2026-10-12T14:30:00.000+05:30\"\n    },\n    {\n      \"epc\": \"E200001\",\n      \"tid\": \"E200001\",\n      \"antennaPort\": 2,\n      \"rssi\": -45,\n      \"readerName\": \"{{readerName}}\",\n      \"readerType\": \"4-Port Reader\",\n      \"ipAddress\": \"192.168.1.50\",\n      \"mode\": \"IN/OUT\",\n      \"eventType\": \"OUT\",\n      \"zoneName\": \"Gate\",\n      \"previousZoneName\": \"\",\n      \"timestamp\": \"2026-10-12T14:31:00.000+05:30\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Same endpoint as \"Post tag reads (batch)\", from a reader in IN/OUT mode.\n\n- mode: \"IN/OUT\"; eventType stays IN | OUT (decided by the desktop app)\n- antennaPort is the real antenna that detected the tag (antenna 1 = IN role, 2 = OUT role here)\n- Duplicate rule unchanged: readerName + tid + eventType + timestamp is saved once\n- These events feed GET /api/tag-presence"
           },
           "response": []
         },
@@ -512,13 +545,13 @@
                 },
                 {
                   "key": "from",
-                  "value": "2026-09-30T00:00:00.000+00:00",
+                  "value": "2026-09-30T00:00:00.000+05:30",
                   "disabled": true,
                   "description": "Inclusive, ISO 8601"
                 },
                 {
                   "key": "to",
-                  "value": "2026-09-30T23:59:59.999+00:00",
+                  "value": "2026-09-30T23:59:59.999+05:30",
                   "disabled": true,
                   "description": "Inclusive, ISO 8601"
                 },
@@ -531,6 +564,38 @@
               ]
             },
             "description": "Newest first. → data: { total, limit, offset, reads[{ id, tid, epc, antennaPort, rssi, readerName, floor, zone, antenna, timestamp, postedToServer, eventType }] }\n\nfloor / zone come from the antenna placement first, then the reader placement; null when not placed."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Tag Presence",
+      "description": "All responses use the envelope { status, message, data }.\n\nIN/OUT live status per EPC for one reader, built only from tag events recorded with mode = \"IN/OUT\". The latest event per EPC is lastEvent: IN → Inside, OUT → Outside.",
+      "item": [
+        {
+          "name": "Get tag presence",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/tag-presence?readerId={{readerId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "tag-presence"
+              ],
+              "query": [
+                {
+                  "key": "readerId",
+                  "value": "{{readerId}}",
+                  "description": "Reader id (required)"
+                }
+              ]
+            },
+            "description": "200 → data: { uniqueTags, inEvents, outEvents, inside, outside, tags[{ epc, lastEvent, status, antennaPort, lastDetection, inCount, outCount, readerName }] }\n\n- tags sorted by lastDetection, newest first\n- inCount / outCount per EPC; inEvents / outEvents are totals; inside / outside count EPCs by last event\n\nErrors: readerId missing → 400 \"Choose a reader.\" · not a number → 400 \"readerId must be a number.\" · unknown reader → 404 \"Reader was not found.\""
           },
           "response": []
         }

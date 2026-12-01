@@ -13,20 +13,25 @@ function assertSecrets() {
  * Build access-token payload from user row.
  * @param {{ id: number, username: string, profile_type: string }} user
  */
-function buildAccessPayload(user) {
-  return {
+function buildAccessPayload(user, device = null) {
+  const payload = {
     id: user.id,
     username: user.username,
     profile_type: user.profile_type,
   };
+  if (device?.id) {
+    payload.deviceId = device.id;
+    payload.deviceName = device.name;
+  }
+  return payload;
 }
 
 /**
  * Generate short-lived access JWT.
  */
-function generateAccessToken(user) {
+function generateAccessToken(user, device = null) {
   assertSecrets();
-  return jwt.sign(buildAccessPayload(user), authConfig.accessTokenSecret, {
+  return jwt.sign(buildAccessPayload(user, device), authConfig.accessTokenSecret, {
     expiresIn: authConfig.accessTokenExpiresIn,
   });
 }
@@ -34,10 +39,15 @@ function generateAccessToken(user) {
 /**
  * Generate long-lived refresh JWT.
  */
-function generateRefreshToken(user) {
+function generateRefreshToken(user, device = null) {
   assertSecrets();
+  const payload = { id: user.id, tokenType: 'refresh' };
+  if (device?.id) {
+    payload.deviceId = device.id;
+    payload.deviceName = device.name;
+  }
   return jwt.sign(
-    { id: user.id, tokenType: 'refresh' },
+    payload,
     authConfig.refreshTokenSecret,
     { expiresIn: authConfig.refreshTokenExpiresIn }
   );

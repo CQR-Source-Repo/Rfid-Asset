@@ -1,4 +1,6 @@
 const db = require('../db');
+const { lastSeenSql } = require('../lib/assetLastSeen');
+const { buildAssetWhereClause, filterEmbeddedAttributesByDevice } = require('../lib/assetScope');
 
 /** Expand location id(s) to include all descendant sub-locations. */
 async function expandWithSubLocations(ids) {
@@ -63,16 +65,33 @@ async function attachAssetAttributeValues(assetRows) {
 /**
  * Assets at a location (and its sub-locations), with joined names and attributes.
  */
-async function getAssetsByLocationId(locationId) {
+async function getAssetsByLocationId(locationId, authz = null, device = null) {
   const locId = Number(locationId);
   if (!Number.isFinite(locId) || locId <= 0) {
     return { error: 'Invalid location id' };
   }
 
-  const locationIds = await expandWithSubLocations([locId]);
+  let locationIds = await expandWithSubLocations([locId]);
 
-  const lastSeenSubquery = `(SELECT MAX(mh.moved_at) FROM movement_history mh WHERE mh.asset_id = a.id)`;
+  // Stay inside the user's location privileges (their ids already include sub-locations).
+  if (authz && !authz.isSuperAdmin && authz.locationIds?.length) {
+    const allowed = new Set(authz.locationIds.map(Number));
+    locationIds = locationIds.filter((id) => allowed.has(Number(id)));
+  }
+  if (!locationIds.length) return { assets: [], locationIds: [] };
+
+  const lastSeenSubquery = lastSeenSql('a');
   const ph = locationIds.map(() => '?').join(',');
+
+  // Asset type and attribute-value privileges (location is handled above).
+  const scope = authz && !authz.isSuperAdmin
+    ? buildAssetWhereClause({
+        locationIds: null,
+        typeIds: authz.typeIds,
+        attrFilters: authz.attrFilters,
+        alias: 'a',
+      })
+    : { sql: '', params: [] };
 
   const [rows] = await db.query(
     `SELECT a.*, at.name AS asset_type_name, l.name AS location_name, tt.name AS tag_type_name, v.name AS vendor_name,
@@ -82,12 +101,13 @@ async function getAssetsByLocationId(locationId) {
      LEFT JOIN locations l ON a.current_location_id = l.id
      LEFT JOIN tag_types tt ON a.tag_type_id = tt.id
      LEFT JOIN vendors v ON a.vendor_id = v.id
-     WHERE a.current_location_id IN (${ph})
+     WHERE a.current_location_id IN (${ph})${scope.sql ? ` AND ${scope.sql}` : ''}
      ORDER BY a.name ASC, a.id DESC`,
-    locationIds
+    [...locationIds, ...scope.params]
   );
 
   await attachAssetAttributeValues(rows);
+  filterEmbeddedAttributesByDevice(rows, device);
   return { assets: rows, locationIds };
 }
 

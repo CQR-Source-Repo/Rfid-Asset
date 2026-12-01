@@ -63,13 +63,8 @@ async function validateAndNormalizeAssetPrivileges(raw) {
       };
     }
 
+    // Value is optional: an empty value means the attribute is granted with no value restriction.
     const value = e.value != null ? String(e.value).trim() : '';
-    if (!value) {
-      return {
-        ok: false,
-        message: `Asset privilege "${label}": value is required`,
-      };
-    }
 
     const pairKey = `${attrId}\u0000${value.toLowerCase()}`;
     if (seenPairs.has(pairKey)) {
@@ -124,7 +119,7 @@ async function validateAndNormalizeAssetPrivileges(raw) {
       };
     }
 
-    if (attr.attr_type === 'list') {
+    if (attr.attr_type === 'list' && value) {
       const allowed = (listOptionsByAttrId.get(attrId) || []).map((v) => v.toLowerCase());
       if (!allowed.length) {
         return {
@@ -147,7 +142,11 @@ async function validateAndNormalizeAssetPrivileges(raw) {
     });
   }
 
-  return { ok: true, value: normalized };
+  // An attribute without a value means "any value": it overrides specific values for that attribute.
+  const anyValueIds = new Set(normalized.filter((n) => !n.value).map((n) => n.attribute_id));
+  const result = normalized.filter((n) => !n.value || !anyValueIds.has(n.attribute_id));
+
+  return { ok: true, value: result };
 }
 
 module.exports = { validateAndNormalizeAssetPrivileges };

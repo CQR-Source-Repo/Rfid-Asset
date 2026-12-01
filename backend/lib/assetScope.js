@@ -25,7 +25,7 @@ function parseAssetPrivileges(val) {
       attribute_id: entry.attribute_id,
       attribute_name: entry.attribute_name,
       value: entry.value != null ? String(entry.value).trim() : '',
-    })).filter((e) => e.attribute_name && e.value);
+    })).filter((e) => e.attribute_name); // value is optional ('' = attribute granted, any value)
   } catch {
     return null;
   }
@@ -38,11 +38,18 @@ function parseAssetPrivileges(val) {
  */
 function groupAttrFilters(attrFilters) {
   const groups = new Map();
+  // Entries without a value grant the attribute for any value, so they add no value filter.
+  const anyValue = new Set(
+    (attrFilters || [])
+      .filter((f) => f.attribute_name && !(f.value != null && String(f.value).trim()))
+      .map((f) => String(f.attribute_name).trim().toLowerCase())
+  );
   for (const f of attrFilters || []) {
     const name = String(f.attribute_name || '').trim();
     const value = f.value != null ? String(f.value).trim() : '';
     if (!name || !value) continue;
     const key = name.toLowerCase();
+    if (anyValue.has(key)) continue;
     if (!groups.has(key)) groups.set(key, { attribute_name: name, values: [] });
     const g = groups.get(key);
     if (!g.values.some((v) => v.toLowerCase() === value.toLowerCase())) g.values.push(value);
@@ -83,6 +90,30 @@ function filterAttributesByPrivilege(rows, authz) {
   return (rows || []).filter((row) =>
     allowed.has(String(row.name || '').trim().toLowerCase())
   );
+}
+
+function deviceAllowsAttribute(device, name) {
+  if (!device?.attributeNames) return true;
+  return device.attributeNames.has(String(name || '').trim().toLowerCase());
+}
+
+/**
+ * Android: keep only rows whose attribute `name` is a display field of the device
+ * (Handheld Devices mapping). Empty mapping = nothing shown.
+ */
+function filterAttributesByDevice(rows, device) {
+  if (!device?.attributeNames) return rows;
+  return (rows || []).filter((row) => deviceAllowsAttribute(device, row.name));
+}
+
+/** Same as filterAttributesByDevice for assets that carry an embedded `attributes` array. */
+function filterEmbeddedAttributesByDevice(assetRows, device) {
+  if (!device?.attributeNames || !assetRows?.length) return;
+  for (const asset of assetRows) {
+    if (Array.isArray(asset.attributes)) {
+      asset.attributes = filterAttributesByDevice(asset.attributes, device);
+    }
+  }
 }
 
 function filterEmbeddedAssetAttributes(assetRows, authz) {
@@ -153,4 +184,7 @@ module.exports = {
   getPrivilegedAttributeNameSet,
   filterAttributesByPrivilege,
   filterEmbeddedAssetAttributes,
+  deviceAllowsAttribute,
+  filterAttributesByDevice,
+  filterEmbeddedAttributesByDevice,
 };

@@ -28,7 +28,13 @@ function PageEmpty({ icon, title, hint }) {
 
 const PLATFORM_OPTIONS = ['Android', 'iOS', 'Windows', 'Other'];
 const READER_TYPE_OPTIONS = ['IR-Reader', '4-Port Reader'];
-const READER_MODE_OPTIONS = ['IN', 'OUT', 'MONITORING'];
+const READER_MODE_OPTIONS = ['IN', 'OUT', 'MONITORING', 'IN/OUT'];
+const ANTENNA_ROLE_OPTIONS = [
+  { value: 'IN', label: 'IN' },
+  { value: 'OUT', label: 'OUT' },
+  { value: 'NONE', label: 'Not assigned' },
+];
+const antennaRoleLabel = (role) => ANTENNA_ROLE_OPTIONS.find((o) => o.value === role)?.label || 'Not assigned';
 
 function SearchBox({ value, onChange, placeholder }) {
   return (
@@ -367,7 +373,7 @@ function resizeAntennas(antennas, count, defaultTxPower) {
   const byNumber = new Map(antennas.map((a) => [a.number, a]));
   return Array.from({ length: n }, (_, i) => {
     const number = i + 1;
-    return byNumber.get(number) || { number, txPower: defaultTxPower, enabled: true };
+    return byNumber.get(number) || { number, txPower: defaultTxPower, enabled: true, role: 'NONE' };
   });
 }
 
@@ -455,7 +461,12 @@ function FixedReaderList() {
       itemSeen: r.itemSeen,
       itemSeenEnabled: !!r.itemSeenEnabled,
       antennas: resizeAntennas(
-        (r.antennas || []).map((a) => ({ number: a.number, txPower: a.txPower, enabled: !!a.enabled })),
+        (r.antennas || []).map((a) => ({
+          number: a.number,
+          txPower: a.txPower,
+          enabled: !!a.enabled,
+          role: a.role || 'NONE',
+        })),
         r.antennaCount,
         r.txPower,
       ),
@@ -507,7 +518,12 @@ function FixedReaderList() {
       readDuration: Number(form.readDuration),
       itemSeen: Number(form.itemSeen),
       itemSeenEnabled: form.itemSeenEnabled,
-      antennas: form.antennas.map((a) => ({ number: a.number, txPower: Number(a.txPower), enabled: a.enabled })),
+      antennas: form.antennas.map((a) => ({
+        number: a.number,
+        txPower: Number(a.txPower),
+        enabled: a.enabled,
+        role: a.role || 'NONE',
+      })),
     };
     setSaving(true);
     try {
@@ -639,6 +655,7 @@ function FixedReaderList() {
                         <th style={{ padding: '8px 10px', borderBottom: '1px solid #e2e8f0' }}>Antenna #</th>
                         <th style={{ padding: '8px 10px', borderBottom: '1px solid #e2e8f0' }}>TX Power</th>
                         <th style={{ padding: '8px 10px', borderBottom: '1px solid #e2e8f0' }}>Enabled</th>
+                        <th style={{ padding: '8px 10px', borderBottom: '1px solid #e2e8f0' }}>IN/OUT Role</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -647,6 +664,7 @@ function FixedReaderList() {
                           <td style={{ padding: '8px 10px', borderBottom: '1px solid #f1f5f9' }}>{a.number}</td>
                           <td style={{ padding: '8px 10px', borderBottom: '1px solid #f1f5f9' }}>{a.txPower}</td>
                           <td style={{ padding: '8px 10px', borderBottom: '1px solid #f1f5f9' }}>{a.enabled ? 'Yes' : 'No'}</td>
+                          <td style={{ padding: '8px 10px', borderBottom: '1px solid #f1f5f9' }}>{antennaRoleLabel(a.role)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -765,6 +783,7 @@ function FixedReaderList() {
                       <th style={{ padding: '6px 8px', borderBottom: '1px solid #e2e8f0' }}>Antenna #</th>
                       <th style={{ padding: '6px 8px', borderBottom: '1px solid #e2e8f0' }}>TX Power</th>
                       <th style={{ padding: '6px 8px', borderBottom: '1px solid #e2e8f0' }}>Enabled</th>
+                      <th style={{ padding: '6px 8px', borderBottom: '1px solid #e2e8f0' }}>IN/OUT Role</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -786,6 +805,16 @@ function FixedReaderList() {
                             onChange={(e) => setAntenna(a.number, { enabled: e.target.checked })}
                             style={{ width: 'auto', margin: 0 }}
                           />
+                        </td>
+                        <td style={{ padding: '6px 8px', borderBottom: '1px solid #f1f5f9' }}>
+                          <select
+                            value={a.role || 'NONE'}
+                            onChange={(e) => setAntenna(a.number, { role: e.target.value })}
+                            style={{ width: 140 }}
+                            aria-label={`Antenna ${a.number} IN/OUT role`}
+                          >
+                            {ANTENNA_ROLE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                          </select>
                         </td>
                       </tr>
                     ))}

@@ -8,7 +8,7 @@ const {
   envelopeNotFound,
   envelopeErrorHandler,
 } = require('../lib/apiEnvelope');
-const { parseBatch, ingestBatch, EVENT_TYPES } = require('../lib/rfidTagEvents');
+const { parseBatch, ingestBatch, releaseLocationLock, EVENT_TYPES } = require('../lib/rfidTagEvents');
 const { isoSql, parseIso, toSqlLocal, nowSql } = require('../lib/rfidTime');
 
 async function recordFailedPost() {
@@ -48,6 +48,7 @@ router.post('/', async (req, res) => {
     await recordFailedPost();
     throw err;
   } finally {
+    await releaseLocationLock(conn).catch(() => {});
     conn.release();
   }
 
@@ -60,7 +61,12 @@ router.post('/', async (req, res) => {
     duplicates: summary.duplicates,
     assetsMatched: summary.assetsMatched,
     movementsLogged: summary.movementsLogged,
+    locationsChanged: summary.locationsChanged,
+    locationsCreated: summary.locationsCreated,
+    ambiguousLocations: summary.ambiguousLocations,
     unassignedTags: summary.unassignedTags,
+    assetsMissing: summary.assetsMissing,
+    assetsFound: summary.assetsFound,
     unknownReaders: summary.unknownReaders,
   });
 });

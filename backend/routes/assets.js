@@ -27,6 +27,7 @@ const { requireModify, requireDelete } = require('../middleware/requireAuthz');
 const { withTransaction } = require('../lib/importHelpers');
 const { attachAssetAttributeValues } = require('../services/assetQueryService');
 const { buildAttrFilterConditions } = require('../lib/assetScope');
+const { lastSeenSql } = require('../lib/assetLastSeen');
 const fs = require('fs').promises;
 
 const ASSET_INVENTORY_STATUSES = ['in_inventory', 'missing', 'not_in_inventory'];
@@ -98,7 +99,7 @@ router.get('/', async (req, res, next) => {
     LEFT JOIN tag_types tt ON a.tag_type_id = tt.id
     LEFT JOIN vendors v ON a.vendor_id = v.id`;
 
-  const lastSeenSubquery = `(SELECT MAX(mh.moved_at) FROM movement_history mh WHERE mh.asset_id = a.id)`;
+  const lastSeenSubquery = lastSeenSql('a');
 
   let query = `SELECT a.*, at.name AS asset_type_name, l.name AS location_name, tt.name AS tag_type_name, v.name AS vendor_name,
     ${lastSeenSubquery} AS lastseen ${baseJoin}`;
@@ -295,7 +296,7 @@ router.get('/:id', async (req, res, next) => {
 
   const [rows] = await db.query(`
     SELECT a.*, at.name AS asset_type_name, l.name AS location_name, tt.name AS tag_type_name, v.name AS vendor_name,
-      (SELECT MAX(mh.moved_at) FROM movement_history mh WHERE mh.asset_id = a.id) AS lastseen
+      ${lastSeenSql('a')} AS lastseen
     FROM assets a
     LEFT JOIN asset_types at ON a.asset_type_id = at.id
     LEFT JOIN locations l ON a.current_location_id = l.id

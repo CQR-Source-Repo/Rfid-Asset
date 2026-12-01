@@ -491,7 +491,7 @@ const doc = new Document({
       spacer(),
       bold('Asset Privileges (Attribute-based)'),
       bullet('Click ... to open the attribute-based filter'),
-      bullet('Select an attribute and enter a value, then click Add Attribute'),
+      bullet('Select an attribute and optionally enter a value (without a value the attribute is added for any value), then click Add Attribute'),
       bullet('Add multiple attribute+value pairs — user sees only assets matching ALL conditions'),
       bullet('Combined with Location and Asset Type privileges for fine-grained access control'),
       note('When a user logs in, all data (assets, locations, asset types) is automatically filtered based on their privileges.'),

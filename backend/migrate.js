@@ -48,6 +48,9 @@ const files = [
   '035_rfid_spec_cleanup.js',
   '036_merge_asset_serial.js',
   '037_rfid_times_to_local.js',
+  '038_reader_in_out_mode.js',
+  '040_drop_reader_locations.js',
+  '041_unassigned_tags_location_last_seen.js',
 ];
 
 /** MySQL errors that are safe to skip when re-running migrations. */

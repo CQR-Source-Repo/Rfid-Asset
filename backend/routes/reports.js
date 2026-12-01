@@ -4,6 +4,7 @@ const db = require('../db');
 const { RFID_TAG_MOVEMENT_NOTE } = require('../lib/rfidMovements');
 const { scopeAssetWhere, filterEmbeddedAssetAttributes } = require('../lib/userAuthz');
 const { attachAssetAttributeValues } = require('../services/assetQueryService');
+const { lastSeenSql } = require('../lib/assetLastSeen');
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -367,7 +368,7 @@ router.get('/most-active-users', async (req, res) => {
 
 /* ─── Overall report (filterable asset list) ─────────────────── */
 
-const OVERALL_LAST_SEEN = '(SELECT MAX(mh.moved_at) FROM movement_history mh WHERE mh.asset_id = a.id)';
+const OVERALL_LAST_SEEN = lastSeenSql('a');
 
 const OVERALL_DATE_FIELDS = {
   created: 'a.created_at',

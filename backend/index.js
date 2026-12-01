@@ -71,6 +71,10 @@ app.use((req, res, next) => {
   next();
 });
 app.use('/api/auth', require('./routes/auth'));
+// Android login — public (no token yet); deviceName is mandatory and must be a registered handheld device
+app.post('/api/mobile/login', require('./controllers/authController').mobileLogin);
+// Handheld name check — public so the app can confirm the device before login
+app.use('/api/public/handheld-devices', require('./routes/publicHandheldDevices'));
 
 const siteBrandingRoutes = require('./routes/siteBranding');
 app.get('/api/site-branding', siteBrandingRoutes.getBranding);
@@ -86,6 +90,7 @@ const { layoutRouter: floorLayoutRoutes, plansRouter: floorPlansRoutes } = requi
 app.use('/api/zones', apiKeyOrToken, require('./routes/zones'));
 app.use('/api/readers', apiKeyOrToken, require('./routes/readers'));
 app.use('/api/tag-reads', apiKeyOrToken, require('./routes/tagReads'));
+app.use('/api/tag-presence', apiKeyOrToken, require('./routes/tagPresence'));
 app.use('/api/reader-status', apiKeyOrToken, require('./routes/readerStatus'));
 app.use('/api/rfid-dashboard', apiKeyOrToken, require('./routes/rfidDashboard'));
 app.use('/api/floor-layout', apiKeyOrToken, floorLayoutRoutes);
@@ -99,8 +104,9 @@ app.use(attachUserContext);
 app.use(loadAuthz);
 
 // Android app APIs (require access token)
-app.use('/api/public/locations', require('./routes/publicLocations'));
-app.use('/api/mobile', require('./routes/mobile'));
+const requireDevice = require('./middleware/requireDevice');
+app.use('/api/public/locations', requireDevice, require('./routes/publicLocations'));
+app.use('/api/mobile', requireDevice, require('./routes/mobile'));
 app.use('/api/locations', require('./routes/locations'));
 app.use('/api/asset-types', require('./routes/assetTypes'));
 app.use('/api/attribute-list', require('./routes/attributeList'));
@@ -132,7 +138,7 @@ app.use((req, res, next) => {
 
 // Body-parse errors on RFID API paths happen before the routers run; answer with the envelope.
 app.use(
-  ['/api/readers', '/api/tag-reads', '/api/reader-status', '/api/rfid-dashboard',
+  ['/api/readers', '/api/tag-reads', '/api/tag-presence', '/api/reader-status', '/api/rfid-dashboard',
     '/api/floor-layout', '/api/floor-plans', '/api/service'],
   require('./lib/apiEnvelope').envelopeErrorHandler
 );

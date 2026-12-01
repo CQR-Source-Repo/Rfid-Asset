@@ -1,5 +1,6 @@
 const db = require('./db');
 const nodemailer = require('nodemailer');
+const { lastMovedSql, lastSeenSql } = require('./lib/assetLastSeen');
 require('dotenv').config();
 
 // Email transporter — configure in .env
@@ -227,7 +228,8 @@ async function runRules() {
 
   const [assets] = await db.query(`
     SELECT a.*, at.name AS asset_type_name, l.name AS location_name,
-      (SELECT MAX(moved_at) FROM movement_history WHERE asset_id = a.id) AS last_seen
+      ${lastMovedSql('a')} AS last_moved,
+      ${lastSeenSql('a')} AS last_seen
     FROM assets a
     LEFT JOIN asset_types at ON a.asset_type_id = at.id
     LEFT JOIN locations l ON a.current_location_id = l.id
@@ -295,9 +297,9 @@ async function runRules() {
         } else {
           for (const asset of scopedAssets) {
             if (rule.asset_action === 'stays_at') {
-              const lastSeen = asset.last_seen ? new Date(asset.last_seen).getTime() : null;
-              if (lastSeen && locationIds?.includes(asset.current_location_id)) {
-                const stayMs = now - lastSeen;
+              const arrivedAt = asset.last_moved ? new Date(asset.last_moved).getTime() : null;
+              if (arrivedAt && locationIds?.includes(asset.current_location_id)) {
+                const stayMs = now - arrivedAt;
                 const thresholdMs = toMs(rule.duration_value, rule.duration_unit);
                 const cond = rule.duration_condition === 'more_than' ? stayMs > thresholdMs : stayMs < thresholdMs;
                 if (cond) {

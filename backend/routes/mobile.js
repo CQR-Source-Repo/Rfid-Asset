@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const { trimAttrName } = require('../attributeNameUtil');
-const { filterAttributesByPrivilege } = require('../lib/assetScope');
+const { filterAttributesByDevice } = require('../lib/assetScope');
 const {
   scopeAssetWhere,
   canModify,
@@ -11,6 +11,8 @@ const {
   assetInScope,
 } = require('../lib/userAuthz');
 const { withTransaction } = require('../lib/importHelpers');
+const { lastSeenSql } = require('../lib/assetLastSeen');
+const { toSqlLocal } = require('../lib/rfidTime');
 const { normalizeRfidTag, shouldLogRfidTagMovement, insertRfidTagMovement } = require('../lib/rfidMovements');
 const {
   resolveAssetImageOnCreate,
@@ -84,7 +86,7 @@ router.get('/asset-types', async (req, res, next) => {
        ORDER BY sort_order, id`,
       typeIds
     );
-    const attrs = filterAttributesByPrivilege(attrRows, req.authz);
+    const attrs = filterAttributesByDevice(attrRows, req.device);
 
     const listAttrIds = attrs.filter((a) => a.attr_type === 'list').map((a) => a.id);
     const optionsByAttr = new Map();
@@ -149,7 +151,7 @@ async function fetchMobileAssets(req, extraConditions = [], extraParams = []) {
     `SELECT a.id, a.asset_code, a.name, a.asset_type_id, a.current_location_id, a.rfid_tag,
             a.description, a.image_url, a.attachment_url, a.attachment_name,
             a.asset_inventory_status, a.updated_at,
-            (SELECT MAX(mh.moved_at) FROM movement_history mh WHERE mh.asset_id = a.id) AS last_seen
+            ${lastSeenSql('a')} AS last_seen
      FROM assets a
      ${scoped.sql}
      ORDER BY a.name ASC, a.id ASC`,
@@ -167,7 +169,7 @@ async function fetchMobileAssets(req, extraConditions = [], extraParams = []) {
     assetIds
   );
   const attrsByAsset = new Map();
-  for (const v of filterAttributesByPrivilege(valueRows, req.authz)) {
+  for (const v of filterAttributesByDevice(valueRows, req.device)) {
     const key = toKey(trimAttrName(v.name));
     if (!key) continue;
     if (!attrsByAsset.has(v.asset_id)) attrsByAsset.set(v.asset_id, {});
@@ -373,7 +375,7 @@ router.patch('/assets/:id', requireModify('asset'), async (req, res, next) => {
         sets.push('updated_at = CURRENT_TIMESTAMP');
         await conn.query(`UPDATE assets SET ${sets.join(', ')} WHERE id = ?`, [...params, asset.id]);
         if (hasAttributes && asset.asset_type_id) {
-          await saveAttributes(conn, asset.id, asset.asset_type_id, body.attributes, new Map());
+          await saveAttributes(conn, asset.id, asset.asset_type_id, body.attributes, new Map(), req.device);
         }
         if (newLocationId) {
           await conn.query(
@@ -553,14 +555,15 @@ function toPositiveInt(value) {
   return Number.isInteger(n) && n > 0 && String(value).trim() === String(n) ? n : null;
 }
 
-async function loadAttributeKeyMap(executor, assetTypeId, cache) {
+/** key -> attribute id for a type; only attributes that are display fields of the device. */
+async function loadAttributeKeyMap(executor, assetTypeId, cache, device) {
   if (cache.has(assetTypeId)) return cache.get(assetTypeId);
   const [rows] = await executor.query(
     'SELECT id, name FROM asset_type_attributes WHERE asset_type_id = ? ORDER BY sort_order, id',
     [assetTypeId]
   );
   const map = new Map();
-  for (const r of rows) {
+  for (const r of filterAttributesByDevice(rows, device)) {
     const key = toKey(trimAttrName(r.name));
     if (key && !map.has(key)) map.set(key, r.id);
   }
@@ -568,9 +571,10 @@ async function loadAttributeKeyMap(executor, assetTypeId, cache) {
   return map;
 }
 
-async function saveAttributes(executor, assetId, assetTypeId, attributes, cache) {
+/** Writes only attributes the device may see (its display fields); other keys are ignored. */
+async function saveAttributes(executor, assetId, assetTypeId, attributes, cache, device) {
   if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) return;
-  const keyMap = await loadAttributeKeyMap(executor, assetTypeId, cache);
+  const keyMap = await loadAttributeKeyMap(executor, assetTypeId, cache, device);
   for (const [rawKey, rawValue] of Object.entries(attributes)) {
     const attrId = keyMap.get(toKey(rawKey));
     if (!attrId) continue;
@@ -616,11 +620,19 @@ async function findExistingAsset(item, action) {
   return null;
 }
 
+/** Handheld lastSeenAt (epoch ms), capped at now; null when absent or invalid. */
+function readSeenAtMs(value) {
+  const ms = Number(value);
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return Math.min(ms, Date.now());
+}
+
 function readSyncFields(item) {
   const status = String(item.status ?? '').trim().toUpperCase();
   const rfidRaw = normalizeRfidTag(item.rfid);
   const assetCode = String(item.assetCode ?? '').trim() || String(item.serial ?? '').trim();
   return {
+    seenAtMs: readSeenAtMs(item.lastSeenAt),
     assetCode,
     name: String(item.name ?? '').trim(),
     assetTypeId: toPositiveInt(item.assetTypeId),
@@ -631,6 +643,16 @@ function readSyncFields(item) {
     status,
     invStatus: SYNC_INVENTORY_STATUS[status] || null,
   };
+}
+
+/** A tagged asset the handheld read (not MISSING) was last seen at the handheld's lastSeenAt. */
+async function markHandheldSeen(executor, assetId, f, rfid) {
+  if (!f.seenAtMs || !rfid || f.status === 'MISSING') return;
+  const seenAt = toSqlLocal(new Date(f.seenAtMs));
+  await executor.query(
+    'UPDATE assets SET rfid_last_seen_at = GREATEST(COALESCE(rfid_last_seen_at, ?), ?) WHERE id = ?',
+    [seenAt, seenAt, assetId]
+  );
 }
 
 async function createSyncedAsset(req, item, f, attrCache) {
@@ -665,14 +687,16 @@ async function createSyncedAsset(req, item, f, attrCache) {
        SELECT ?, id, NULL FROM asset_type_attributes WHERE asset_type_id = ?`,
       [id, f.assetTypeId]
     );
-    await saveAttributes(conn, id, f.assetTypeId, item.attributes, attrCache);
+    await saveAttributes(conn, id, f.assetTypeId, item.attributes, attrCache, req.device);
 
     await conn.query(
-      'INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes) VALUES (?, NULL, ?, ?)',
-      [id, f.locationId, 'Initial placement']
+      `INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes, moved_at)
+       VALUES (?, NULL, ?, ?, COALESCE(FROM_UNIXTIME(? / 1000), CURRENT_TIMESTAMP))`,
+      [id, f.locationId, 'Initial placement', f.seenAtMs]
     );
+    await markHandheldSeen(conn, id, f, f.rfid);
     if (shouldLogRfidTagMovement(null, f.rfid)) {
-      await insertRfidTagMovement(conn, id, f.locationId);
+      await insertRfidTagMovement(conn, id, f.locationId, f.seenAtMs);
       await conn.query('DELETE FROM unassigned_tags WHERE tag_value = ?', [f.rfid]);
     }
     return {
@@ -725,16 +749,18 @@ async function updateSyncedAsset(req, item, f, existing, attrCache) {
         next.invStatus, image.imageUrl, image.isCustom, existing.id,
       ]
     );
-    await saveAttributes(conn, existing.id, next.assetTypeId, item.attributes, attrCache);
+    await saveAttributes(conn, existing.id, next.assetTypeId, item.attributes, attrCache, req.device);
 
     if (next.locationId && next.locationId !== existing.current_location_id) {
       await conn.query(
-        'INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes) VALUES (?, ?, ?, ?)',
-        [existing.id, existing.current_location_id, next.locationId, 'Handheld sync']
+        `INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes, moved_at)
+         VALUES (?, ?, ?, ?, COALESCE(FROM_UNIXTIME(? / 1000), CURRENT_TIMESTAMP))`,
+        [existing.id, existing.current_location_id, next.locationId, 'Handheld sync', f.seenAtMs]
       );
     }
+    await markHandheldSeen(conn, existing.id, f, next.rfid);
     if (shouldLogRfidTagMovement(existing.rfid_tag, next.rfid) && next.locationId) {
-      await insertRfidTagMovement(conn, existing.id, next.locationId);
+      await insertRfidTagMovement(conn, existing.id, next.locationId, f.seenAtMs);
       await conn.query('DELETE FROM unassigned_tags WHERE tag_value = ?', [next.rfid]);
     }
   });
@@ -746,63 +772,205 @@ async function updateSyncedAsset(req, item, f, existing, attrCache) {
 }
 
 /**
- * POST /api/mobile/register
- * Body: { deviceName, platform }. Returns the existing device when the name is
- * already registered (platform is updated), otherwise creates it.
+ * POST /api/mobile/register — retired.
+ * Devices are registered only in the web Handheld Devices page; Android logs in with
+ * POST /api/mobile/login and gets "Device not registered" for unknown device names.
  */
-router.post('/register', async (req, res, next) => {
+router.post('/register', (req, res) => {
+  res.status(410).json({
+    status: false,
+    code: 'REGISTER_RETIRED',
+    message: 'Device self-registration is disabled. Ask an admin to register the device, then use POST /api/mobile/login',
+  });
+});
+
+const SCAN_MAX_TAGS = 500;
+const UNASSIGNED_SOURCE_HANDHELD = 'handheld reader';
+// On a re-scan, an unassigned row is only overwritten by a scan that is not older than its last seen time.
+// last_seen_at must stay the LAST assignment so these comparisons see the old value.
+const SCAN_NEWER = "VALUES(last_seen_at) >= COALESCE(last_seen_at, '1000-01-01')";
+
+/** movement_history.moved_at has whole seconds, so allow 1 s when comparing. */
+function scanNotOlder(seenMs, lastMovedAt) {
+  if (!lastMovedAt) return true;
+  return seenMs >= new Date(lastMovedAt).getTime() - 1000;
+}
+
+/** Cleans the request tags: de-duplicates (latest time wins) and reports unusable entries in `skipped`. */
+function readScanTags(rawTags, batchSeenMs, skipped) {
+  const tags = new Map();
+  for (const item of rawTags) {
+    const isObj = item && typeof item === 'object' && !Array.isArray(item);
+    const rfid = normalizeRfidTag(isObj ? (item.rfid ?? item.tag ?? item.epc) : item);
+    if (!rfid) {
+      skipped.push({ rfid: null, reason: 'Empty tag' });
+      continue;
+    }
+    if (rfid.length > 255) {
+      skipped.push({ rfid: `${rfid.slice(0, 40)}...`, reason: 'Tag is too long (max 255 characters)' });
+      continue;
+    }
+    const seenMs = (isObj ? readSeenAtMs(item.lastSeenAt) : null) ?? batchSeenMs;
+    const key = rfid.toLowerCase();
+    const prev = tags.get(key);
+    if (!prev || seenMs > prev.seenMs) tags.set(key, { rfid, seenMs });
+  }
+  return tags;
+}
+
+/**
+ * POST /api/mobile/tags/scan
+ * Body: { locationId, tags: ["E280...", ...], lastSeenAt? } — tags may also be { rfid, lastSeenAt } objects.
+ * Tags already on an asset: last seen is updated; the asset is moved to locationId when it is elsewhere,
+ * and a missing asset is marked in inventory again.
+ * Tags on no asset are stored in unassigned_tags (source "handheld reader", reader = device name, location).
+ */
+router.post('/tags/scan', requireModify('asset'), async (req, res, next) => {
   try {
-    const deviceName = String(req.body?.deviceName ?? '').trim();
-    const platform = String(req.body?.platform ?? '').trim().toLowerCase() || null;
-    if (!deviceName) return res.status(400).json({ message: 'deviceName is required' });
-    if (deviceName.length > 255) {
-      return res.status(400).json({ message: 'deviceName is too long (max 255 characters)' });
+    const body = req.body || {};
+    const locationId = toPositiveInt(body.locationId);
+    if (!locationId) return res.status(400).json({ message: 'locationId is required' });
+    if (!Array.isArray(body.tags) || !body.tags.length) {
+      return res.status(400).json({ message: 'tags array is required' });
     }
-    if (platform && platform.length > 40) {
-      return res.status(400).json({ message: 'platform is too long (max 40 characters)' });
+    if (body.tags.length > SCAN_MAX_TAGS) {
+      return res.status(400).json({ message: `A maximum of ${SCAN_MAX_TAGS} tags is allowed per request` });
+    }
+    if (!locationAllowed(req.authz, locationId)) {
+      return res.status(403).json({ message: 'Location not allowed for this user' });
+    }
+    const [[location]] = await db.query('SELECT id, name FROM locations WHERE id = ?', [locationId]);
+    if (!location) return res.status(404).json({ message: `Location ${locationId} not found` });
+
+    const deviceName = req.device.name;
+    const batchSeenMs = readSeenAtMs(body.lastSeenAt) ?? Date.now();
+    const skipped = [];
+    const tags = readScanTags(body.tags, batchSeenMs, skipped);
+    const rfids = [...tags.values()].map((t) => t.rfid);
+
+    const assetByTag = new Map();
+    const inScope = new Set();
+    if (rfids.length) {
+      const [assetRows] = await db.query(
+        `SELECT a.id, a.name, a.rfid_tag, a.current_location_id, a.asset_inventory_status,
+                (SELECT MAX(mh.moved_at) FROM movement_history mh WHERE mh.asset_id = a.id) AS last_moved_at
+         FROM assets a WHERE a.rfid_tag IN (${placeholders(rfids)})`,
+        rfids
+      );
+      for (const a of assetRows) assetByTag.set(String(a.rfid_tag).trim().toLowerCase(), a);
+
+      const scoped = scopeAssetWhere(req.authz, 'a', [`a.rfid_tag IN (${placeholders(rfids)})`], rfids);
+      const [scopeRows] = await db.query(`SELECT a.id FROM assets a ${scoped.sql}`, scoped.params);
+      for (const r of scopeRows) inScope.add(r.id);
     }
 
-    const [existing] = await db.query(
-      'SELECT id, name, platform FROM handheld_devices WHERE BINARY TRIM(name) = BINARY ? LIMIT 1',
-      [deviceName]
-    );
-    if (existing.length) {
-      const device = existing[0];
-      if (platform && platform !== device.platform) {
-        await db.query('UPDATE handheld_devices SET platform = ? WHERE id = ?', [platform, device.id]);
-        device.platform = platform;
-      }
-      return res.json({ deviceId: String(device.id), name: device.name, platform: device.platform });
-    }
+    const counts = { assigned: 0, lastSeenUpdated: 0, moved: 0, found: 0, queued: 0, updatedQueued: 0 };
 
-    const deviceId = await withTransaction(db, async (conn) => {
-      const [result] = await conn.query(
-        'INSERT INTO handheld_devices (name, platform, is_active) VALUES (?, ?, 1)',
-        [deviceName, platform]
-      );
-      const [defaults] = await conn.query(
-        `SELECT a.id FROM asset_type_attributes a
-         INNER JOIN (SELECT MIN(id) AS id FROM asset_type_attributes GROUP BY BINARY TRIM(name)) b
-           ON a.id = b.id`
-      );
-      if (defaults.length) {
+    await withTransaction(db, async (conn) => {
+      const assignedTags = [];
+
+      for (const [key, t] of tags) {
+        const seenSql = toSqlLocal(new Date(t.seenMs));
+        const asset = assetByTag.get(key);
+
+        if (!asset) {
+          const [result] = await conn.query(
+            `INSERT INTO unassigned_tags (tag_value, source, reader_id, zone_id, location_id, notes, last_seen_at)
+             VALUES (?, ?, ?, NULL, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               source = IF(${SCAN_NEWER}, VALUES(source), source),
+               reader_id = IF(${SCAN_NEWER}, VALUES(reader_id), reader_id),
+               zone_id = IF(${SCAN_NEWER}, NULL, zone_id),
+               location_id = IF(${SCAN_NEWER}, VALUES(location_id), location_id),
+               notes = IF(${SCAN_NEWER}, VALUES(notes), notes),
+               last_seen_at = GREATEST(COALESCE(last_seen_at, VALUES(last_seen_at)), VALUES(last_seen_at))`,
+            [
+              t.rfid, UNASSIGNED_SOURCE_HANDHELD, deviceName.slice(0, 100),
+              locationId, `Scanned at ${location.name}`, seenSql,
+            ]
+          );
+          if (result.affectedRows === 1) counts.queued += 1;
+          else if (result.affectedRows === 2) counts.updatedQueued += 1;
+          continue;
+        }
+
+        counts.assigned += 1;
+        assignedTags.push(t.rfid);
+        if (!inScope.has(asset.id)) {
+          skipped.push({ rfid: t.rfid, reason: 'Asset not allowed for this user' });
+          continue;
+        }
+
         await conn.query(
-          `INSERT IGNORE INTO handheld_device_attributes (device_id, attribute_id)
-           VALUES ${defaults.map(() => '(?, ?)').join(', ')}`,
-          defaults.flatMap((d) => [result.insertId, d.id])
+          `UPDATE assets
+              SET rfid_last_seen_at = GREATEST(COALESCE(rfid_last_seen_at, ?), ?), updated_at = updated_at
+            WHERE id = ?`,
+          [seenSql, seenSql, asset.id]
+        );
+        counts.lastSeenUpdated += 1;
+
+        // A scan older than the asset's last movement never moves it.
+        if (!scanNotOlder(t.seenMs, asset.last_moved_at)) continue;
+
+        const differs = Number(asset.current_location_id) !== locationId;
+        const wasMissing = asset.asset_inventory_status === 'missing';
+        if (!differs && !wasMissing) continue;
+
+        if (wasMissing) {
+          await conn.query(
+            `UPDATE assets SET asset_inventory_status = 'in_inventory', current_location_id = ?,
+               updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+            [locationId, asset.id]
+          );
+          counts.found += 1;
+        } else {
+          await conn.query(
+            'UPDATE assets SET current_location_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+            [locationId, asset.id]
+          );
+        }
+        if (differs) counts.moved += 1;
+        await conn.query(
+          `INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes, moved_at)
+           VALUES (?, ?, ?, ?, COALESCE(FROM_UNIXTIME(? / 1000), CURRENT_TIMESTAMP))`,
+          [
+            asset.id, asset.current_location_id, locationId,
+            wasMissing ? `Found at ${location.name} · ${deviceName}` : `Handheld scan · ${deviceName} · ${location.name}`,
+            t.seenMs,
+          ]
         );
       }
-      return result.insertId;
+
+      // A tag that belongs to an asset must not stay in the unassigned list.
+      if (assignedTags.length) {
+        await conn.query(
+          `DELETE FROM unassigned_tags WHERE tag_value IN (${placeholders(assignedTags)})`,
+          assignedTags
+        );
+      }
     });
 
-    await audit.log(
-      'Handheld',
-      'Added',
-      `Handheld device "${deviceName}" was registered${platform ? ` (${platform})` : ''}`,
-      req.auditUser,
-      req.auditUserId
-    );
-    res.json({ deviceId: String(deviceId), name: deviceName, platform });
+    if (counts.moved || counts.found) {
+      setImmediate(() => runRules().catch((e) => console.error('Rule engine error:', e.message)));
+    }
+    if (counts.moved || counts.found || counts.queued || counts.updatedQueued) {
+      await audit.log(
+        'Asset',
+        'Scanned',
+        `Handheld scan from "${deviceName}" at "${location.name}": ${tags.size} tag(s), ${counts.assigned} on assets ` +
+          `(${counts.moved} moved, ${counts.found} found), ${counts.queued} new and ${counts.updatedQueued} updated unassigned tag(s)`,
+        req.auditUser,
+        req.auditUserId
+      );
+    }
+
+    res.json({
+      received: body.tags.length,
+      ...counts,
+      skipped,
+      location: { id: location.id, name: location.name },
+      lastSyncTime: syncTimeNow(),
+    });
   } catch (err) {
     next(err);
   }

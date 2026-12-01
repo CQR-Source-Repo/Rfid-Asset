@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "5d2b7e0a-3c41-4b8e-9f6d-android-mobile-api",
     "name": "RFID Asset — Android Mobile APIs",
-    "description": "Android handheld APIs.\n\n1. Run **Auth → Login** first (saves `accessToken` and `refreshToken`).\n2. Every other request uses Bearer `{{accessToken}}`.\n3. On 401, run **Auth → Refresh Token**.\n4. **Create Asset** saves the new id into `assetId`.\n\nAsset `status`: INVENTORIED | MISSING | UNTAGGED. `inventoryStatus`: inventory | missing.\nAttribute `fieldType`: TEXT | NUMBER | DATE | LIST (LIST includes `options`).",
+    "description": "Android handheld APIs.\n\n1. Run **Auth → Handheld Device Lookup** (GET /api/public/handheld-devices?deviceName=) to check the handheld is registered and active. No token.\n2. Run **Auth → Login** (POST /api/mobile/login with `deviceName`; saves `accessToken` and `refreshToken`). Tokens are bound to the device, and locations, assets and attributes are scoped to the user's privileges and the device's display fields.\n3. Every other request uses Bearer `{{accessToken}}`.\n4. On 401, run **Auth → Refresh Token**.\n5. **Create Asset** saves the new id into `assetId`.\n\nAsset `status`: INVENTORIED | MISSING | UNTAGGED. `inventoryStatus`: inventory | missing.\nAttribute `fieldType`: TEXT | NUMBER | DATE | LIST (LIST includes `options`).",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -24,6 +24,39 @@
     {
       "name": "Auth",
       "item": [
+        {
+          "name": "Handheld Device Lookup",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 lookup', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.property('available');",
+                  "  pm.expect(body).to.have.property('deviceName');",
+                  "  pm.expect(body.available).to.eql(body.status);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/public/handheld-devices?deviceName={{deviceName}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "public", "handheld-devices"],
+              "query": [{ "key": "deviceName", "value": "{{deviceName}}" }]
+            },
+            "description": "Public. Exact device name. 200 with available true and the stored deviceName when the handheld is registered and active. 200 with available false when the name is unknown or inactive. 400 when deviceName is missing."
+          },
+          "response": []
+        },
         {
           "name": "Login",
           "event": [
@@ -47,10 +80,10 @@
             "header": [{ "key": "Content-Type", "value": "application/json" }],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"username\": \"administrator\",\n  \"password\": \"admin\"\n}"
+              "raw": "{\n  \"username\": \"administrator\",\n  \"password\": \"admin\",\n  \"deviceName\": \"{{deviceName}}\"\n}"
             },
-            "url": "{{baseUrl}}/api/auth/login",
-            "description": "Public. Returns `user`, `accessToken`, `refreshToken`. Saves both tokens to collection variables."
+            "url": "{{baseUrl}}/api/mobile/login",
+            "description": "Public. `deviceName` is mandatory and must be registered (and active) on the web Handheld Devices page, otherwise 403 `DEVICE_NOT_REGISTERED`. Returns `user`, `device`, `accessToken`, `refreshToken` (tokens are bound to the device). Saves both tokens to collection variables."
           }
         },
         {

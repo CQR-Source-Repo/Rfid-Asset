@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import {
   getUnassignedTags, assignUnassignedTag, deleteUnassignedTag,
-  getZones, getAssetDropdown,
+  getZones, getLocations, getAssetDropdown,
 } from '../api';
 import { useToast } from '../Toast';
 import { toastApiFailure } from '../apiErrorHandling';
@@ -102,8 +102,10 @@ function AssignTagModal({ tag, onClose, onAssigned }) {
 export default function UnassignedTags() {
   const [items, setItems] = useState([]);
   const [zones, setZones] = useState([]);
+  const [locations, setLocations] = useState([]);
   const [search, setSearch] = useState('');
-  const [zoneFilter, setZoneFilter] = useState('');
+  // '' = all, 'loc:<id>' = handheld scan location, 'zone:<id>' = fixed-reader zone
+  const [locationFilter, setLocationFilter] = useState('');
   const [loading, setLoading] = useState(true);
   const [assignTag, setAssignTag] = useState(null);
   const [total, setTotal] = useState(0);
@@ -118,7 +120,8 @@ export default function UnassignedTags() {
     setLoading(true);
     const params = { page: currentPage, limit: pageSize };
     if (searchQuery) params.search = searchQuery;
-    if (zoneFilter) params.zone_id = zoneFilter;
+    if (locationFilter.startsWith('loc:')) params.location_id = locationFilter.slice(4);
+    else if (locationFilter.startsWith('zone:')) params.zone_id = locationFilter.slice(5);
     return getUnassignedTags(params)
       .then((r) => {
         const body = r.data;
@@ -130,7 +133,7 @@ export default function UnassignedTags() {
       })
       .catch((e) => toastApiFailure(e, 'Unassigned tags'))
       .finally(() => setLoading(false));
-  }, [currentPage, pageSize, searchQuery, zoneFilter]);
+  }, [currentPage, pageSize, searchQuery, locationFilter]);
 
   useEffect(() => {
     const timer = setTimeout(() => { load(); }, searchQuery ? 300 : 0);
@@ -139,7 +142,7 @@ export default function UnassignedTags() {
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, zoneFilter, pageSize]);
+  }, [searchQuery, locationFilter, pageSize]);
 
   useEffect(() => {
     if (currentPage > totalPages) setCurrentPage(totalPages);
@@ -149,6 +152,9 @@ export default function UnassignedTags() {
     getZones()
       .then((r) => setZones(Array.isArray(r.data) ? r.data : []))
       .catch((e) => toastApiFailure(e, 'Zones'));
+    getLocations()
+      .then((r) => setLocations(Array.isArray(r.data) ? r.data : []))
+      .catch((e) => toastApiFailure(e, 'Locations'));
   }, []);
 
   const remove = async (row) => {
@@ -179,7 +185,7 @@ export default function UnassignedTags() {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search tag, source, reader, zone, notes..."
+            placeholder="Search tag, source, reader, location, notes..."
             style={{
               width: '100%', padding: '7px 10px 7px 30px',
               border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box',
@@ -187,12 +193,21 @@ export default function UnassignedTags() {
           />
         </div>
         <select
-          value={zoneFilter}
-          onChange={(e) => setZoneFilter(e.target.value)}
+          value={locationFilter}
+          onChange={(e) => setLocationFilter(e.target.value)}
           style={{ padding: '7px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13 }}
         >
-          <option value="">All zones</option>
-          {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+          <option value="">All locations</option>
+          {locations.length > 0 && (
+            <optgroup label="Locations">
+              {locations.map((l) => <option key={`loc:${l.id}`} value={`loc:${l.id}`}>{l.name}</option>)}
+            </optgroup>
+          )}
+          {zones.length > 0 && (
+            <optgroup label="Zones">
+              {zones.map((z) => <option key={`zone:${z.id}`} value={`zone:${z.id}`}>{z.name}</option>)}
+            </optgroup>
+          )}
         </select>
         <button className="btn btn-secondary btn-sm" onClick={load} disabled={loading}>
           Refresh
@@ -209,9 +224,9 @@ export default function UnassignedTags() {
               <th>Tag Value</th>
               <th style={{ width: 120 }}>Source</th>
               <th style={{ width: 100 }}>Reader</th>
-              <th style={{ width: 150 }}>Zone</th>
+              <th style={{ width: 150 }}>Location</th>
               <th>Notes</th>
-              <th style={{ width: 180 }}>Created</th>
+              <th style={{ width: 180 }}>Last Seen</th>
               <th style={{ width: 160 }}></th>
             </tr>
           </thead>
@@ -233,10 +248,14 @@ export default function UnassignedTags() {
                 <td style={monoStyle}>{row.tag_value}</td>
                 <td>{row.source || '—'}</td>
                 <td>{row.reader_id || '—'}</td>
-                <td style={{ color: row.zone_name ? '#374151' : '#aaa' }}>{row.zone_name || '—'}</td>
+                <td style={{ color: row.location_name || row.zone_name ? '#374151' : '#aaa' }}>
+                  {row.location_name || row.zone_name || '—'}
+                </td>
                 <td style={{ color: row.notes ? '#374151' : '#aaa' }}>{row.notes || '—'}</td>
                 <td style={{ fontSize: 13, color: '#6b7280' }}>
-                  {row.created_at ? new Date(row.created_at).toLocaleString() : '—'}
+                  {(row.last_seen_at || row.created_at)
+                    ? new Date(row.last_seen_at || row.created_at).toLocaleString()
+                    : '—'}
                 </td>
                 <td style={{ whiteSpace: 'nowrap' }}>
                   <button className="btn btn-primary btn-sm" onClick={() => setAssignTag(row)} style={{ marginRight: 6 }}>
