@@ -224,6 +224,28 @@ router.put('/:id', requireModify('asset_type'), optionalImageUpload('asset_types
   const [[typeRow]] = await db.query('SELECT image_url FROM asset_types WHERE id = ?', [typeId]);
   if (!typeRow) return res.status(404).json({ message: 'Not found' });
 
+  // Block setting parent to self or a descendant (would create a cycle — W-ATY-012)
+  const newParentId = req.body.parent_id ? Number(req.body.parent_id) : null;
+  if (newParentId) {
+    if (newParentId === Number(typeId)) {
+      return res.status(400).json({ message: 'An asset type cannot be its own parent' });
+    }
+    const [allTypes] = await db.query('SELECT id, parent_id FROM asset_types');
+    const descendants = new Set();
+    const collect = (pid) => {
+      for (const t of allTypes) {
+        if (Number(t.parent_id) === Number(pid) && !descendants.has(t.id)) {
+          descendants.add(t.id);
+          collect(t.id);
+        }
+      }
+    };
+    collect(typeId);
+    if (descendants.has(newParentId)) {
+      return res.status(400).json({ message: 'Cannot set a child type as parent (would create a loop)' });
+    }
+  }
+
   let imageUrl = typeRow.image_url;
   if (truthyFormFlag(req.body.remove_image)) {
     if (imageUrl) await safeUnlinkImageUrl(imageUrl);

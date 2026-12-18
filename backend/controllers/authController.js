@@ -8,6 +8,35 @@ const {
   getRefreshTokenExpiryDate,
 } = require('../helpers/jwt');
 const refreshTokenService = require('../services/refreshTokenService');
+const {
+  getLockStatus,
+  recordFailure,
+  clearFailures,
+  formatRetryClock,
+  MAX_ATTEMPTS,
+} = require('../lib/loginRateLimit');
+
+function loginFailurePayload(limit) {
+  if (limit.locked) {
+    return {
+      status: false,
+      message: `Too many failed attempts. Please try again in ${formatRetryClock(limit.retryAfterSeconds)}.`,
+      code: 'LOGIN_LOCKED',
+      locked: true,
+      retryAfterSeconds: limit.retryAfterSeconds,
+      remainingAttempts: 0,
+      maxAttempts: MAX_ATTEMPTS,
+    };
+  }
+  return {
+    status: false,
+    message: `Invalid username or password. ${limit.remainingAttempts} ${limit.remainingAttempts === 1 ? 'try' : 'tries'} remaining.`,
+    code: 'INVALID_CREDENTIALS',
+    locked: false,
+    remainingAttempts: limit.remainingAttempts,
+    maxAttempts: MAX_ATTEMPTS,
+  };
+}
 
 const AUTH_USER_SELECT = `
   id, username, email, profile_type,
@@ -45,9 +74,12 @@ function toAuthUser(user) {
 
 /**
  * POST /api/auth/login
+ * Body: { username, password, forceLogin?: boolean }
+ * If the user already has an active session elsewhere and forceLogin is not true,
+ * returns 409 SESSION_EXISTS so the client can confirm before kicking the other device.
  */
 async function login(req, res) {
-  const { username, password } = req.body;
+  const { username, password, forceLogin } = req.body;
 
   if (!username || !password) {
     return res.status(400).json({
@@ -56,37 +88,74 @@ async function login(req, res) {
     });
   }
 
+  const locked = getLockStatus(username);
+  if (locked?.locked) {
+    return res.status(429).json(loginFailurePayload(locked));
+  }
+
+  // Username is case-sensitive (Admin ≠ admin).
   const [rows] = await db.query(
-    `SELECT ${AUTH_USER_SELECT}, password_hash FROM users WHERE username = ? LIMIT 1`,
+    `SELECT ${AUTH_USER_SELECT}, password_hash FROM users
+     WHERE BINARY TRIM(username) = BINARY ? LIMIT 1`,
     [username.trim()]
   );
 
   if (!rows.length) {
+    const limit = recordFailure(username);
     await audit.log('Login Failure', 'Login Failure', `User ${username} login failed — user not found`, username);
-    return res.status(401).json({
-      status: false,
-      message: 'Invalid username or password',
-    });
+    return res.status(limit.locked ? 429 : 401).json(loginFailurePayload(limit));
   }
 
   const user = rows[0];
   const valid = await bcrypt.compare(password, user.password_hash);
 
   if (!valid) {
+    const limit = recordFailure(username);
     await audit.log('Login Failure', 'Login Failure', `User ${username} login failed — wrong password`, username, user.id);
-    return res.status(401).json({
+    return res.status(limit.locked ? 429 : 401).json(loginFailurePayload(limit));
+  }
+
+  clearFailures(username);
+
+  const force = forceLogin === true || forceLogin === 1 || forceLogin === 'true';
+  const activeSessions = await refreshTokenService.countActiveWebSessions(user.id);
+  if (activeSessions > 0 && !force) {
+    return res.status(409).json({
       status: false,
-      message: 'Invalid username or password',
+      code: 'SESSION_EXISTS',
+      message:
+        'This user is already logged in on another PC/device. If you continue, that session will be signed out.',
+      activeSessions,
     });
+  }
+
+  if (force && activeSessions > 0) {
+    await refreshTokenService.revokeWebSessionsForUser(user.id);
+    try {
+      await db.query(
+        'UPDATE users SET web_sessions_revoked_at = NOW() WHERE id = ?',
+        [user.id]
+      );
+    } catch (err) {
+      if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+    }
   }
 
   const accessToken = generateAccessToken(user);
   const refreshToken = generateRefreshToken(user);
   const expiresAt = getRefreshTokenExpiryDate();
 
-  await refreshTokenService.saveRefreshToken(user.id, refreshToken, expiresAt);
+  await refreshTokenService.saveRefreshToken(user.id, refreshToken, expiresAt, { deviceId: null });
   await db.query('INSERT INTO login_logs (user_id, username) VALUES (?, ?)', [user.id, user.username]);
-  await audit.log('Login', 'User Logged In', `User ${username} signed in`, username, user.id);
+  await audit.log(
+    'Login',
+    'User Logged In',
+    forceLogin && activeSessions > 0
+      ? `User ${username} signed in (replaced ${activeSessions} other session(s))`
+      : `User ${username} signed in`,
+    username,
+    user.id
+  );
 
   return res.json({
     status: true,
@@ -100,7 +169,7 @@ async function login(req, res) {
 /** Active registered handheld device by name (case-sensitive, trimmed), or null. */
 async function findRegisteredDeviceByName(deviceName) {
   const [rows] = await db.query(
-    `SELECT id, name, platform FROM handheld_devices
+    `SELECT id, name, platform, license_issued_at FROM handheld_devices
      WHERE BINARY TRIM(name) = BINARY ? AND is_active = 1 LIMIT 1`,
     [deviceName]
   );
@@ -110,7 +179,7 @@ async function findRegisteredDeviceByName(deviceName) {
 /** Active registered handheld device by id, or null. */
 async function findRegisteredDeviceById(deviceId) {
   const [rows] = await db.query(
-    'SELECT id, name, platform FROM handheld_devices WHERE id = ? AND is_active = 1 LIMIT 1',
+    'SELECT id, name, platform, license_issued_at FROM handheld_devices WHERE id = ? AND is_active = 1 LIMIT 1',
     [deviceId]
   );
   return rows[0] || null;
@@ -146,22 +215,33 @@ async function mobileLogin(req, res) {
     });
   }
 
+  const locked = getLockStatus(username);
+  if (locked?.locked) {
+    return res.status(429).json(loginFailurePayload(locked));
+  }
+
+  // Username is case-sensitive (Admin ≠ admin).
   const [rows] = await db.query(
-    `SELECT ${AUTH_USER_SELECT}, password_hash FROM users WHERE username = ? LIMIT 1`,
+    `SELECT ${AUTH_USER_SELECT}, password_hash FROM users
+     WHERE BINARY TRIM(username) = BINARY ? LIMIT 1`,
     [username.trim()]
   );
 
   if (!rows.length) {
+    const limit = recordFailure(username);
     await audit.log('Login Failure', 'Login Failure', `User ${username} mobile login failed — user not found`, username);
-    return res.status(401).json({ status: false, message: 'Invalid username or password' });
+    return res.status(limit.locked ? 429 : 401).json(loginFailurePayload(limit));
   }
 
   const user = rows[0];
   const valid = await bcrypt.compare(password, user.password_hash);
   if (!valid) {
+    const limit = recordFailure(username);
     await audit.log('Login Failure', 'Login Failure', `User ${username} mobile login failed — wrong password`, username, user.id);
-    return res.status(401).json({ status: false, message: 'Invalid username or password' });
+    return res.status(limit.locked ? 429 : 401).json(loginFailurePayload(limit));
   }
+
+  clearFailures(username);
 
   // Checked after credentials so the device registry is not exposed to anonymous callers.
   const device = await findRegisteredDeviceByName(deviceName);
@@ -176,11 +256,28 @@ async function mobileLogin(req, res) {
     return deviceNotRegistered(res);
   }
 
+  if (!device.license_issued_at) {
+    await audit.log(
+      'Login Failure',
+      'Login Failure',
+      `User ${username} mobile login failed — device "${deviceName}" not licensed`,
+      username,
+      user.id
+    );
+    return res.status(403).json({
+      status: false,
+      code: 'DEVICE_NOT_LICENSED',
+      message: 'This handheld device does not have a license. Ask a Super Administrator to issue one.',
+    });
+  }
+
   const accessToken = generateAccessToken(user, device);
   const refreshToken = generateRefreshToken(user, device);
   const expiresAt = getRefreshTokenExpiryDate();
 
-  await refreshTokenService.saveRefreshToken(user.id, refreshToken, expiresAt);
+  await refreshTokenService.saveRefreshToken(user.id, refreshToken, expiresAt, {
+    deviceId: device.id,
+  });
   await db.query('INSERT INTO login_logs (user_id, username) VALUES (?, ?)', [user.id, user.username]);
   await audit.log(
     'Login',
@@ -190,11 +287,24 @@ async function mobileLogin(req, res) {
     user.id
   );
 
+  let licenseMeta = { expired: false, expires_at: null, warnings: [] };
+  try {
+    const { getUsage, softLicenseMeta } = require('../lib/siteLicense');
+    licenseMeta = softLicenseMeta(await getUsage());
+  } catch (_) { /* optional */ }
+
   return res.json({
     status: true,
     message: 'Login successful',
     user: toAuthUser(user),
-    device: { id: device.id, name: device.name, platform: device.platform },
+    device: {
+      id: device.id,
+      name: device.name,
+      platform: device.platform,
+      licensed: true,
+      license_issued_at: device.license_issued_at,
+    },
+    license: licenseMeta,
     accessToken,
     refreshToken,
   });
@@ -229,6 +339,7 @@ async function refreshToken(req, res) {
   if (!session || session.user_id !== decoded.id) {
     return res.status(403).json({
       status: false,
+      code: 'SESSION_REVOKED',
       message: 'Invalid or revoked refresh token',
     });
   }
@@ -248,13 +359,21 @@ async function refreshToken(req, res) {
 
   const user = users[0];
 
-  // Device-bound (Android) sessions: the device must still be registered and active.
+  // Device-bound (Android) sessions: the device must still be registered, active, and licensed.
   let device = null;
   if (decoded.deviceId) {
     device = await findRegisteredDeviceById(decoded.deviceId);
     if (!device) {
       await refreshTokenService.revokeById(session.id);
       return deviceNotRegistered(res);
+    }
+    if (!device.license_issued_at) {
+      await refreshTokenService.revokeById(session.id);
+      return res.status(403).json({
+        status: false,
+        code: 'DEVICE_NOT_LICENSED',
+        message: 'This handheld device does not have a license. Ask a Super Administrator to issue one.',
+      });
     }
   }
 
@@ -264,7 +383,9 @@ async function refreshToken(req, res) {
   const newRefreshToken = generateRefreshToken(user, device);
   const expiresAt = getRefreshTokenExpiryDate();
   await refreshTokenService.revokeById(session.id);
-  await refreshTokenService.saveRefreshToken(user.id, newRefreshToken, expiresAt);
+  await refreshTokenService.saveRefreshToken(user.id, newRefreshToken, expiresAt, {
+    deviceId: device?.id || null,
+  });
 
   return res.json({
     status: true,
@@ -277,6 +398,7 @@ async function refreshToken(req, res) {
 /**
  * POST /api/auth/logout
  * Revokes refresh token session.
+ * Public route (no Bearer required) — resolve the user from the refresh session so Logout is audited.
  */
 async function logout(req, res) {
   const { refreshToken: token } = req.body;
@@ -288,10 +410,48 @@ async function logout(req, res) {
     });
   }
 
+  let userId = req.user?.id || null;
+  let username = req.user?.username || null;
+
+  // Optional Bearer (logout is public; frontend may still send access token).
+  if (!userId) {
+    try {
+      const header = req.headers.authorization || '';
+      const parts = header.split(' ');
+      if (parts.length === 2 && parts[0] === 'Bearer') {
+        const { verifyAccessToken } = require('../helpers/jwt');
+        const decoded = verifyAccessToken(parts[1]);
+        userId = decoded.id || null;
+        username = decoded.username || null;
+      }
+    } catch {
+      /* ignore invalid/expired access token — refresh session is enough */
+    }
+  }
+
+  // Look up before revoke — primary path when no Bearer is sent.
+  const session = await refreshTokenService.findValidSession(token);
+  if (session?.user_id) {
+    userId = session.user_id;
+    if (!username) {
+      const [[row]] = await db.query(
+        'SELECT username FROM users WHERE id = ? LIMIT 1',
+        [userId]
+      );
+      username = row?.username || null;
+    }
+  }
+
   const revoked = await refreshTokenService.revokeRefreshToken(token);
 
-  if (req.user?.id) {
-    await audit.log('Logout', 'User Logged Out', `User ${req.user.username} signed out`, req.user.username, req.user.id);
+  if (userId) {
+    await audit.log(
+      'Logout',
+      'User Logged Out',
+      `User ${username || userId} signed out`,
+      username || String(userId),
+      userId
+    );
   }
 
   return res.json({

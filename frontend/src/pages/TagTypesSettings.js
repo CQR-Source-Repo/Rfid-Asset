@@ -4,6 +4,7 @@ import { useToast } from '../Toast';
 import { toastApiFailure } from '../apiErrorHandling';
 import CheckableMasterList from '../components/CheckableMasterList';
 import ConfirmModal from '../components/ConfirmModal';
+import { formatDateTime } from '../utils/dateFormat';
 
 export default function TagTypesSettings() {
   const [items, setItems]     = useState([]);
@@ -99,7 +100,7 @@ export default function TagTypesSettings() {
             {[
               { label: 'Name',        value: selected.name },
               { label: 'Description', value: selected.description || '—' },
-              { label: 'Created',     value: new Date(selected.created_at).toLocaleString() },
+              { label: 'Created',     value: formatDateTime(selected.created_at) },
             ].map(({ label, value }) => (
               <div key={label} style={{ display: 'flex', fontSize: 14, marginBottom: 14 }}>
                 <span style={{ minWidth: 160, fontWeight: 500, color: '#6b7280' }}>{label}</span>

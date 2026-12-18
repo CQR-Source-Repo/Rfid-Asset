@@ -4,6 +4,13 @@
 
 const db = require('../db');
 const { buildAssetWhereClause } = require('../lib/assetScope');
+const { RFID_TAG_MOVEMENT_NOTE } = require('../lib/rfidMovements');
+
+const NON_MOVE_NOTES = [
+  RFID_TAG_MOVEMENT_NOTE,
+  'Initial placement',
+  'Imported',
+];
 
 async function expandWithSubLocations(ids) {
   if (!ids || !ids.length) return ids;
@@ -53,7 +60,8 @@ async function getLocationDashboardDetail(locationId, assetScope = null) {
        SUM(CASE WHEN a.status = 'active' THEN 1 ELSE 0 END) AS active_assets,
        SUM(CASE WHEN a.status = 'maintenance' THEN 1 ELSE 0 END) AS maintenance_assets,
        SUM(CASE WHEN a.status = 'inactive' THEN 1 ELSE 0 END) AS inactive_assets,
-       SUM(CASE WHEN a.asset_inventory_status = 'missing' THEN 1 ELSE 0 END) AS missing_assets
+       SUM(CASE WHEN a.asset_inventory_status = 'missing' THEN 1 ELSE 0 END) AS missing_assets,
+       SUM(CASE WHEN a.rfid_tag IS NULL OR TRIM(a.rfid_tag) = '' THEN 1 ELSE 0 END) AS untagged_assets
      FROM assets a
      WHERE a.current_location_id = ?${assetJoinFilter}`,
     [id, ...assetFilterParams]
@@ -87,21 +95,27 @@ async function getLocationDashboardDetail(locationId, assetScope = null) {
     byTypeParams
   );
 
-  const recentTxWhere = assetWhereNoLocation.active
-    ? `(mh.to_location_id = ? OR mh.from_location_id = ?) AND ${assetWhereNoLocation.sql}`
-    : 'mh.to_location_id = ? OR mh.from_location_id = ?';
-  const recentTxParams = assetWhereNoLocation.active
-    ? [id, id, ...assetFilterParams]
-    : [id, id];
+  // Real location moves only — exclude initial placement / RFID tagged / same-location rows.
+  const recentTxConditions = [
+    '(mh.to_location_id = ? OR mh.from_location_id = ?)',
+    'NOT (mh.from_location_id <=> mh.to_location_id)',
+    `(mh.notes IS NULL OR mh.notes NOT IN (${NON_MOVE_NOTES.map(() => '?').join(',')}))`,
+  ];
+  const recentTxParams = [id, id, ...NON_MOVE_NOTES];
+  if (assetWhereNoLocation.active) {
+    recentTxConditions.push(assetWhereNoLocation.sql);
+    recentTxParams.push(...assetFilterParams);
+  }
 
   const [recentTx] = await db.query(
-    `SELECT mh.moved_at, a.name AS asset_name, a.asset_code,
+    `SELECT mh.id, mh.moved_at, mh.from_location_id, mh.to_location_id,
+      a.name AS asset_name, a.asset_code,
       fl.name AS from_loc, tl.name AS to_loc
      FROM movement_history mh
      JOIN assets a ON mh.asset_id = a.id
      LEFT JOIN locations fl ON mh.from_location_id = fl.id
      LEFT JOIN locations tl ON mh.to_location_id = tl.id
-     WHERE ${recentTxWhere}
+     WHERE ${recentTxConditions.join(' AND ')}
      ORDER BY mh.moved_at DESC
      LIMIT 5`,
     recentTxParams
@@ -112,6 +126,10 @@ async function getLocationDashboardDetail(locationId, assetScope = null) {
     [loc.name]
   );
 
+  const untagged = Number(assetStats.untagged_assets) || 0;
+  const missing = Number(assetStats.missing_assets) || 0;
+  const total = Number(assetStats.asset_count) || 0;
+
   return {
     id: loc.id,
     name: loc.name,
@@ -120,11 +138,12 @@ async function getLocationDashboardDetail(locationId, assetScope = null) {
     parent_location: loc.parent_name || null,
     parent_id: loc.parent_id,
     location_type: loc.location_type_name || null,
-    asset_count: Number(assetStats.asset_count) || 0,
+    asset_count: total,
     active_assets: Number(assetStats.active_assets) || 0,
     maintenance_assets: Number(assetStats.maintenance_assets) || 0,
     inactive_assets: Number(assetStats.inactive_assets) || 0,
-    missing_assets: Number(assetStats.missing_assets) || 0,
+    missing_assets: missing,
+    untagged_assets: untagged,
     child_locations_count: Number(child_locations_count) || 0,
     sub_locations: subLocs,
     assets_by_type: byType,
@@ -132,8 +151,9 @@ async function getLocationDashboardDetail(locationId, assetScope = null) {
     recent_alerts: recentAlerts,
     // Legacy fields for older clients
     loc,
-    total: Number(assetStats.asset_count) || 0,
-    missing: Number(assetStats.missing_assets) || 0,
+    total,
+    missing,
+    untagged,
     subLocs,
     byType,
     recentTx,

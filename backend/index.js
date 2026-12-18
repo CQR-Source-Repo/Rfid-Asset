@@ -6,6 +6,20 @@ const verifyToken = require('./middleware/verifyToken');
 
 
 const app = express();
+app.disable('x-powered-by');
+
+// Hardening headers (A5 / A24 / A25)
+app.use((req, res, next) => {
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
 
 const routeMethods = ['all', 'get', 'post', 'put', 'patch', 'delete'];
 
@@ -95,9 +109,10 @@ app.use('/api/reader-status', apiKeyOrToken, require('./routes/readerStatus'));
 app.use('/api/rfid-dashboard', apiKeyOrToken, require('./routes/rfidDashboard'));
 app.use('/api/floor-layout', apiKeyOrToken, floorLayoutRoutes);
 app.use('/api/floor-plans', apiKeyOrToken, floorPlansRoutes);
-app.use('/api/service', apiKeyOrToken, require('./routes/rfidService'));
+app.use('/api/services', apiKeyOrToken, require('./routes/rfidService'));
 
 app.use(verifyToken);
+app.use(require('./middleware/rejectDeviceTokenOnWeb'));
 const attachUserContext = require('./middleware/attachUserContext');
 const loadAuthz = require('./middleware/loadAuthz');
 app.use(attachUserContext);
@@ -127,6 +142,7 @@ app.use('/api/depreciation', require('./routes/depreciation'));
 app.use('/api/handheld-devices', require('./routes/handheldDevices'));
 app.use('/api/unassigned-tags', require('./routes/unassignedTags'));
 app.use('/api/site-branding', siteBrandingRoutes);
+app.use('/api/site-license', require('./routes/siteLicense'));
 
 const { startRuleEngine } = require('./ruleEngine');
 startRuleEngine();
@@ -139,7 +155,7 @@ app.use((req, res, next) => {
 // Body-parse errors on RFID API paths happen before the routers run; answer with the envelope.
 app.use(
   ['/api/readers', '/api/tag-reads', '/api/tag-presence', '/api/reader-status', '/api/rfid-dashboard',
-    '/api/floor-layout', '/api/floor-plans', '/api/service'],
+    '/api/floor-layout', '/api/floor-plans', '/api/services'],
   require('./lib/apiEnvelope').envelopeErrorHandler
 );
 

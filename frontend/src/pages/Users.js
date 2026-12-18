@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react';
 import api, { getAttributeList, getAttributes } from '../api';
 import { toastApiFailure } from '../apiErrorHandling';
 import { useToast } from '../Toast';
+import { useAuth } from '../AuthContext';
 import ConfirmModal from '../components/ConfirmModal';
+import { formatDateTime } from '../utils/dateFormat';
 
 const PROFILE_LABELS = {
   super_admin: 'Super Administrator',
@@ -84,9 +86,12 @@ function addPrivSelectionWithAncestors(items, sel, id) {
   return next;
 }
 
-/** Select node, its ancestors, and all descendants (for location tree cascade). */
+/**
+ * Select a node and all its descendants (parent → include children).
+ * Do NOT auto-add ancestors — that inflated "3 selected" into 7 when picking leaf locations.
+ */
 function addPrivSelectionWithTree(items, sel, id) {
-  const toAdd = [Number(id), ...getAncestorIds(items, id), ...getDescendantIds(items, id)];
+  const toAdd = [Number(id), ...getDescendantIds(items, id)];
   const next = [...sel];
   toAdd.forEach((x) => {
     if (!next.some((v) => Number(v) === x)) next.push(x);
@@ -101,6 +106,51 @@ function removePrivSelectionSubtree(items, sel, id) {
 
 function allPrivItemIds(items) {
   return items.map((i) => Number(i.id));
+}
+
+/** Keep only privilege ids that still exist in the catalog (drops stale / deleted). */
+function prunePrivSelectionToItems(items, selected) {
+  const flat = flattenPrivilegeCatalog(items);
+  const normalized = normalizePrivSelection(selected);
+  if (normalized == null) return null;
+  const valid = new Set(flat.map((i) => Number(i.id)));
+  const next = normalized.filter((id) => valid.has(Number(id)));
+  return next.length ? next : null;
+}
+
+/** Flat list of catalog rows (supports accidental tree payloads with children). */
+function flattenPrivilegeCatalog(items) {
+  if (!Array.isArray(items)) return [];
+  const out = [];
+  const walk = (list) => {
+    for (const row of list) {
+      if (!row || row.id == null) continue;
+      out.push(row);
+      if (Array.isArray(row.children) && row.children.length) walk(row.children);
+    }
+  };
+  walk(items);
+  return out;
+}
+
+function asDataList(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.data)) return payload.data;
+  return [];
+}
+
+/** Resolve privilege ids → names only (never "#14"). */
+function privilegeIdsToNamesLabel(val, items, emptyLabel) {
+  if (!val || !val.length) return emptyLabel;
+  const byId = new Map(
+    flattenPrivilegeCatalog(items).map((i) => [Number(i.id), String(i.name || '').trim()]),
+  );
+  const names = val.map((id) => byId.get(Number(id))).filter(Boolean);
+  if (!names.length) {
+    return flattenPrivilegeCatalog(items).length ? `${val.length} selected` : 'Loading…';
+  }
+  if (names.length <= 2) return names.join(', ');
+  return `${names.slice(0, 2).join(', ')} +${names.length - 2} more`;
 }
 
 function userMatchesSearch(user, q) {
@@ -130,14 +180,14 @@ function PrivilegeTreePicker({
   renderNodeExtra,
   cascadeDescendants = false,
 }) {
-  const [sel, setSel] = useState(() => normalizePrivSelection(selected));
+  const [sel, setSel] = useState(() => prunePrivSelectionToItems(items, selected));
   const [expanded, setExpanded] = useState({});
   const allowAll = sel === null;
   const tree = useMemo(() => buildPrivilegeTree(items), [items]);
 
   useEffect(() => {
-    setSel(normalizePrivSelection(selected));
-  }, [selected]);
+    setSel(prunePrivSelectionToItems(items, selected));
+  }, [selected, items]);
 
   useEffect(() => {
     const exp = {};
@@ -148,17 +198,17 @@ function PrivilegeTreePicker({
   }, [items]);
 
   const selectAll = () => setSel(allPrivItemIds(items));
-  const unselectAll = () => setSel(null);
+  const unselectAll = () => setSel(null); // null = allow all
 
   const addSelection = (base, nid) =>
     cascadeDescendants
-      ? addPrivSelectionWithTree(items, base, nid)
-      : addPrivSelectionWithAncestors(items, base, nid);
+      ? addPrivSelectionWithTree(items, base || [], nid)
+      : addPrivSelectionWithAncestors(items, base || [], nid);
 
   const removeSelection = (base, nid) =>
     cascadeDescendants
-      ? removePrivSelectionSubtree(items, base, nid)
-      : base.filter((x) => Number(x) !== nid);
+      ? removePrivSelectionSubtree(items, base || [], nid)
+      : (base || []).filter((x) => Number(x) !== nid);
 
   const toggle = (id) => {
     const nid = Number(id);
@@ -230,7 +280,15 @@ function PrivilegeTreePicker({
     );
   };
 
-  const selectedCount = sel ? sel.length : 0;
+  const selectedCount = Array.isArray(sel) ? sel.length : 0;
+
+  const commitSave = () => {
+    if (allowAll) {
+      onSave(null);
+      return;
+    }
+    onSave(prunePrivSelectionToItems(items, sel));
+  };
 
   return (
     <div className="modal-overlay" style={{ zIndex: 400 }}>
@@ -263,8 +321,10 @@ function PrivilegeTreePicker({
 
         <div className="modal-actions">
           <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
-          <button type="button" className="btn btn-primary" onClick={() => onSave(sel)}>
-            {allowAll ? 'Allow All' : `Allow ${selectedCount} ${saveLabelSingular}${selectedCount !== 1 ? 's' : ''}`}
+          <button type="button" className="btn btn-primary" onClick={commitSave}>
+            {allowAll
+              ? 'Allow All'
+              : `Allow ${selectedCount} ${saveLabelSingular}${selectedCount !== 1 ? 's' : ''}`}
           </button>
         </div>
       </div>
@@ -586,6 +646,7 @@ function AssetPrivilegePicker({ current, onClose, onSave, assetTypes = [] }) {
 // ── User Form ──────────────────────────────────────────────────
 function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
   const { showToast } = useToast();
+  const { currentUser, applySessionUpdate } = useAuth();
   const isEdit = !!user;
   const initialProfileType = user?.profile_type || 'admin';
   const initialReadOnly = initialProfileType === 'normal';
@@ -668,6 +729,8 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
     );
   };
 
+  const isEditingSelf = isEdit && Number(user?.id) === Number(currentUser?.id);
+
   const validate = () => {
     const e = {};
     if (!form.username.trim()) e.username = 'Required';
@@ -677,6 +740,12 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
       e.email = 'Enter a valid email address';
     }
     if (!isEdit && !form.password) e.password = 'Required';
+    if (form.password) {
+      if (form.password.length < 8) e.password = 'At least 8 characters';
+      else if (!/[A-Za-z]/.test(form.password) || !/[0-9]/.test(form.password)) {
+        e.password = 'Must include letters and numbers';
+      }
+    }
     if (form.password && form.password !== form.confirm_password) e.confirm_password = 'Passwords do not match';
     setErrors(e);
     return Object.keys(e).length === 0;
@@ -696,9 +765,34 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
       payload.asset_can_delete = false;
     }
     try {
-      if (isEdit) await api.put(`/users/${user.id}`, payload);
-      else await api.post('/users', payload);
-      showToast(isEdit ? 'User updated successfully' : 'User created successfully', 'success');
+      if (isEdit) {
+        const res = await api.put(`/users/${user.id}`, payload);
+        const data = res.data || {};
+        // Self role/privilege change: refresh session so tabs/API auth match the new profile.
+        if (
+          data.mustRefreshSession
+          && data.user
+          && data.accessToken
+          && data.refreshToken
+          && Number(user.id) === Number(currentUser?.id)
+        ) {
+          applySessionUpdate(data.user, data.accessToken, data.refreshToken);
+          showToast(
+            data.roleChanged
+              ? 'Role updated. Your access has been refreshed.'
+              : 'User updated successfully',
+            'success'
+          );
+        } else if (data.user && Number(user.id) === Number(currentUser?.id)) {
+          applySessionUpdate(data.user);
+          showToast('User updated successfully', 'success');
+        } else {
+          showToast('User updated successfully', 'success');
+        }
+      } else {
+        await api.post('/users', payload);
+        showToast('User created successfully', 'success');
+      }
       onSaved();
       onClose();
     } catch (e) {
@@ -714,13 +808,8 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
     return `${arr.length} selected`;
   };
 
-  const locPrivLabel = (val) => {
-    if (!val || !val.length) return '— Any Location —';
-    // Show names of selected locations
-    const names = val.map((id) => locations.find((l) => Number(l.id) === Number(id))?.name || `#${id}`);
-    if (names.length <= 2) return names.join(', ');
-    return `${names.slice(0, 2).join(', ')} +${names.length - 2} more`;
-  };
+  const locPrivLabel = (val) =>
+    privilegeIdsToNamesLabel(val, locations, '— Any Location —');
 
   const assetPrivLabel = (val) => {
     if (!val || !val.length) return '-Any Asset-';
@@ -736,12 +825,31 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
     }).join(', ');
   };
 
-  const assetTypePrivLabel = (val) => {
-    if (!val || !val.length) return '— Any Asset Type —';
-    const names = val.map((id) => assetTypes.find((t) => Number(t.id) === Number(id))?.name || `#${id}`);
-    if (names.length <= 2) return names.join(', ');
-    return `${names.slice(0, 2).join(', ')} +${names.length - 2} more`;
-  };
+  const assetTypePrivLabel = (val) =>
+    privilegeIdsToNamesLabel(val, assetTypes, '— Any Asset Type —');
+
+  // Drop deleted / out-of-scope privilege ids so the edit field shows real names + correct counts
+  useEffect(() => {
+    if (!locations?.length && !assetTypes?.length) return;
+    setForm((prev) => {
+      const nextLoc = locations?.length
+        ? prunePrivSelectionToItems(locations, prev.location_privileges)
+        : prev.location_privileges;
+      const nextTypes = assetTypes?.length
+        ? prunePrivSelectionToItems(assetTypes, prev.asset_type_privileges)
+        : prev.asset_type_privileges;
+      const locSame =
+        JSON.stringify(nextLoc) === JSON.stringify(prev.location_privileges);
+      const typeSame =
+        JSON.stringify(nextTypes) === JSON.stringify(prev.asset_type_privileges);
+      if (locSame && typeSame) return prev;
+      return {
+        ...prev,
+        location_privileges: nextLoc,
+        asset_type_privileges: nextTypes,
+      };
+    });
+  }, [locations, assetTypes]);
 
   return (
     <div className="modal-overlay" style={{ zIndex: 200 }}>
@@ -786,12 +894,20 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
           <div className="form-row">
             <label>Profile Type <span className="required">*</span></label>
             <div className="field-wrap">
-              <select value={form.profile_type} onChange={e => handleProfileTypeChange(e.target.value)}>
+              <select
+                value={form.profile_type}
+                onChange={e => handleProfileTypeChange(e.target.value)}
+                disabled={isEditingSelf}
+              >
                 <option value="super_admin">Super Administrator</option>
                 <option value="admin">Administrator</option>
                 <option value="normal">Normal</option>
               </select>
-              <span style={{ fontSize: 12, color: '#888', marginTop: 4 }}>{PROFILE_DESC[form.profile_type]}</span>
+              <span style={{ fontSize: 12, color: '#888', marginTop: 4 }}>
+                {isEditingSelf
+                  ? 'You cannot change your own profile type'
+                  : PROFILE_DESC[form.profile_type]}
+              </span>
             </div>
           </div>
 
@@ -940,16 +1056,27 @@ function UserPageEmpty({ icon, title, hint }) {
 }
 
 // ── User Detail Panel ──────────────────────────────────────────
-function UserDetail({ user, locations, assetTypes, onEdit, onDelete }) {
-  const privLabel = (val, allLabel, items) => {
-    if (!val) return allLabel;
-    let arr = val;
-    if (typeof arr === 'string') { try { arr = JSON.parse(arr); } catch { return allLabel; } }
-    if (!arr || !arr.length) return allLabel;
-    if (items) return arr.map((id) => items.find((i) => Number(i.id) === Number(id))?.name || id).join(', ');
-    // attribute-based (value is optional)
-    return arr.map(e => (e.value ? `${e.attribute_name}=${e.value}` : `${e.attribute_name} (any value)`)).join(', ');
-  };
+/** Privilege labels: show names only — never raw IDs for missing/deleted rows. */
+function formatPrivilegeNames(val, allLabel, items) {
+  if (!val) return allLabel;
+  let arr = val;
+  if (typeof arr === 'string') {
+    try { arr = JSON.parse(arr); } catch { return allLabel; }
+  }
+  if (!arr || !arr.length) return allLabel;
+  if (items) {
+    const names = arr
+      .map((id) => items.find((i) => Number(i.id) === Number(id))?.name)
+      .filter(Boolean);
+    return names.length ? names.join(', ') : '—';
+  }
+  return arr
+    .map((e) => (e.value ? `${e.attribute_name}=${e.value}` : `${e.attribute_name} (any value)`))
+    .join(', ');
+}
+
+function UserDetail({ user, locations, assetTypes, onEdit, onDelete, isSelf }) {
+  const privLabel = (val, allLabel, items) => formatPrivilegeNames(val, allLabel, items);
 
   return (
     <div className="location-types-main">
@@ -962,6 +1089,7 @@ function UserDetail({ user, locations, assetTypes, onEdit, onDelete }) {
           { label: 'User Name', value: user.username },
           { label: 'Email', value: user.email || '—' },
           { label: 'User Type', value: PROFILE_LABELS[user.profile_type] },
+          { label: 'Last Logged', value: formatDateTime(user.last_logged_at) },
           { label: 'Location Privileges', value: privLabel(user.location_privileges, 'Any Location', locations) },
           { label: 'Asset Type Privileges', value: privLabel(user.asset_type_privileges, 'Any Asset Type', assetTypes) },
           { label: 'Asset Privileges', value: privLabel(user.asset_privileges, 'Any Asset', null) },
@@ -974,7 +1102,9 @@ function UserDetail({ user, locations, assetTypes, onEdit, onDelete }) {
       </div>
         <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 32 }}>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onEdit}>Edit</button>
-          <button type="button" className="btn btn-danger btn-sm" onClick={onDelete}>Delete</button>
+          {!isSelf && (
+            <button type="button" className="btn btn-danger btn-sm" onClick={onDelete}>Delete</button>
+          )}
         </div>
       </div>
     </div>
@@ -993,7 +1123,7 @@ export default function Users() {
   const [userSearch, setUserSearch] = useState('');
   const [confirmDialog, setConfirmDialog] = useState(null);
 
-  const currentUser  = (() => { try { return JSON.parse(sessionStorage.getItem('rfid_user') || 'null'); } catch { return null; } })();
+  const { currentUser } = useAuth();
   const isSuperAdmin = currentUser?.profile_type === 'super_admin';
 
   const userSearchQuery = userSearch.trim().toLowerCase();
@@ -1006,37 +1136,41 @@ export default function Users() {
     if (isSuperAdmin) {
       Promise.all([
         api.get('/users'),
-        api.get('/locations'),
-        api.get('/asset-types'),
+        api.get('/locations', { params: { catalog: 1 } }),
+        api.get('/asset-types', { params: { catalog: 1 } }),
       ]).then(([u, l, at]) => {
-        setUsers(u.data);
-        setLocations(l.data);
-        setAssetTypes(at.data);
+        setUsers(asDataList(u.data));
+        setMyProfile(null);
+        setLocations(asDataList(l.data));
+        setAssetTypes(asDataList(at.data));
       }).catch((e) => toastApiFailure(e, 'Users'));
     } else {
       Promise.all([
         api.get('/users'),
-        api.get('/locations'),
-        api.get('/asset-types'),
+        api.get('/locations', { params: { catalog: 1 } }),
+        api.get('/asset-types', { params: { catalog: 1 } }),
       ]).then(([u, l, at]) => {
-        const me = u.data.find(x => x.id === currentUser?.id) || null;
+        const list = asDataList(u.data);
+        const me = list.find(x => x.id === currentUser?.id) || null;
         setMyProfile(me);
-        setLocations(l.data);
-        setAssetTypes(at.data);
+        setUsers([]);
+        setSelected(null);
+        setLocations(asDataList(l.data));
+        setAssetTypes(asDataList(at.data));
       }).catch((e) => toastApiFailure(e, 'Users'));
     }
-  }, []);
+  }, [isSuperAdmin, currentUser?.id]);
 
   const reload = async () => {
     try {
       const [u, l, at] = await Promise.all([
         api.get('/users'),
-        api.get('/locations'),
-        api.get('/asset-types'),
+        api.get('/locations', { params: { catalog: 1 } }),
+        api.get('/asset-types', { params: { catalog: 1 } }),
       ]);
-      setUsers(u.data);
-      setLocations(l.data);
-      setAssetTypes(at.data);
+      setUsers(asDataList(u.data));
+      setLocations(asDataList(l.data));
+      setAssetTypes(asDataList(at.data));
       if (selected) {
         const updated = u.data.find(x => x.id === selected.id);
         setSelected(updated || null);
@@ -1048,6 +1182,10 @@ export default function Users() {
 
   const handleDelete = () => {
     if (!selected || !isSuperAdmin) return;
+    if (Number(selected.id) === Number(currentUser?.id)) {
+      toastApiFailure({ response: { data: { message: 'You cannot delete your own account' } } }, 'Delete user');
+      return;
+    }
     const user = selected;
     setConfirmDialog({
       title: 'Delete User',
@@ -1069,14 +1207,7 @@ export default function Users() {
 
   // ── Non-super-admin: show ONLY their own profile, read-only ──
   if (!isSuperAdmin) {
-    const privLabel = (val, allLabel, items) => {
-      if (!val) return allLabel;
-      let arr = val;
-      if (typeof arr === 'string') { try { arr = JSON.parse(arr); } catch { return allLabel; } }
-      if (!arr || !arr.length) return allLabel;
-      if (items) return arr.map((id) => items.find((i) => Number(i.id) === Number(id))?.name || id).join(', ');
-      return arr.map(e => (e.value ? `${e.attribute_name}=${e.value}` : `${e.attribute_name} (any value)`)).join(', ');
-    };
+    const privLabel = (val, allLabel, items) => formatPrivilegeNames(val, allLabel, items);
 
     return (
       <div>
@@ -1090,6 +1221,7 @@ export default function Users() {
               { label: 'User Name',              value: myProfile.username },
               { label: 'Email',                  value: myProfile.email || '—' },
               { label: 'Profile Type',           value: PROFILE_LABELS[myProfile.profile_type] },
+              { label: 'Last Logged',            value: formatDateTime(myProfile.last_logged_at) },
               { label: 'Location Privileges',    value: privLabel(myProfile.location_privileges, 'Any Location', locations) },
               { label: 'Asset Type Privileges',  value: privLabel(myProfile.asset_type_privileges, 'Any Asset Type', assetTypes) },
               { label: 'Asset Privileges',       value: privLabel(myProfile.asset_privileges, 'Any Asset', null) },
@@ -1171,6 +1303,7 @@ export default function Users() {
               assetTypes={assetTypes}
               onEdit={() => { setEditUser(selected); setShowForm(true); }}
               onDelete={handleDelete}
+              isSelf={Number(selected.id) === Number(currentUser?.id)}
             />
           ) : (
             <UserPageEmpty

@@ -3,6 +3,25 @@ const router  = express.Router();
 const db      = require('../db');
 const audit   = require('../audit');
 
+function validateVendorContact({ email, phone, website }) {
+  const errors = [];
+  const emailVal = email != null ? String(email).trim() : '';
+  const phoneVal = phone != null ? String(phone).trim() : '';
+  const websiteVal = website != null ? String(website).trim() : '';
+
+  if (emailVal && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailVal)) {
+    errors.push('Enter a valid email address');
+  }
+  if (phoneVal && !/^[+\d][\d\s().-]{5,24}$/.test(phoneVal)) {
+    errors.push('Enter a valid phone number');
+  }
+  if (websiteVal) {
+    const ok = /^(https?:\/\/)?([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(\/\S*)?$/.test(websiteVal);
+    if (!ok) errors.push('Enter a valid website URL');
+  }
+  return errors;
+}
+
 // GET all vendors
 router.get('/', async (req, res) => {
   const [rows] = await db.query('SELECT * FROM vendors ORDER BY name');
@@ -21,6 +40,9 @@ router.post('/', async (req, res) => {
   const { name, contact, email, phone, website, description } = req.body;
   if (!name?.trim()) return res.status(400).json({ message: 'Name is required' });
 
+  const contactErrors = validateVendorContact({ email, phone, website });
+  if (contactErrors.length) return res.status(400).json({ message: contactErrors.join('; ') });
+
   const [existing] = await db.query('SELECT id FROM vendors WHERE LOWER(name) = LOWER(?)', [name]);
   if (existing.length) return res.status(400).json({ message: `Vendor "${name}" already exists` });
 
@@ -36,6 +58,9 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   const { name, contact, email, phone, website, description } = req.body;
   if (!name?.trim()) return res.status(400).json({ message: 'Name is required' });
+
+  const contactErrors = validateVendorContact({ email, phone, website });
+  if (contactErrors.length) return res.status(400).json({ message: contactErrors.join('; ') });
 
   const [existing] = await db.query(
     'SELECT id FROM vendors WHERE LOWER(name) = LOWER(?) AND id != ?', [name, req.params.id]

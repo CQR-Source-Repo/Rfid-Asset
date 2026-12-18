@@ -16,7 +16,9 @@ function authorizeRoles(...allowedRoles) {
       });
     }
 
-    if (!allowed.has(req.user.profile_type)) {
+    // Prefer DB-backed authz when loaded — JWT profile_type can be stale after a role change.
+    const profileType = req.authz?.profileType || req.user.profile_type;
+    if (!allowed.has(profileType)) {
       return res.status(403).json({
         status: false,
         message: 'Insufficient permissions for this resource',

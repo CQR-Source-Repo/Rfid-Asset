@@ -16,7 +16,11 @@ router.get('/', async (req, res) => {
     'SELECT COUNT(*) AS tagsToday FROM tag_events WHERE event_time >= ? AND event_time < ?',
     todayRangeSql()
   );
-  const [[service]] = await db.query('SELECT status FROM service_state WHERE id = 1');
+  const [serviceRows] = await db.query('SELECT status FROM rfid_services');
+  let serviceStatus = 'NOT_CREATED';
+  if (serviceRows.some((s) => s.status === 'RUNNING')) serviceStatus = 'RUNNING';
+  else if (serviceRows.some((s) => s.status === 'STOPPED')) serviceStatus = 'STOPPED';
+
   const [[stats]] = await db.query(
     `SELECT successful_posts, failed_posts, tags_posted, ${isoSql('last_post_at')} AS last_post_iso
        FROM api_post_stats WHERE id = 1`
@@ -33,7 +37,7 @@ router.get('/', async (req, res) => {
     running,
     stopped: totalReaders - running,
     tagsToday: Number(tagsToday),
-    serviceStatus: service ? service.status : 'NOT_CREATED',
+    serviceStatus,
     server: {
       successfulPosts: Number(stats?.successful_posts || 0),
       failedPosts: Number(stats?.failed_posts || 0),

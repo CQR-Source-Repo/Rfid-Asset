@@ -1,6 +1,8 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import api from '../api';
 import { toastApiFailure } from '../apiErrorHandling';
+import { useAuth } from '../AuthContext';
+import { formatDateTime } from '../utils/dateFormat';
 
 const PAGE_SIZES = [25, 50, 100, 500];
 
@@ -48,6 +50,9 @@ function defaultFromDate() {
 }
 
 export default function AuditLog() {
+  const { currentUser } = useAuth();
+  const isPrivileged =
+    currentUser?.profile_type === 'super_admin' || currentUser?.profile_type === 'admin';
   const [logs, setLogs] = useState([]);
   const [total, setTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
@@ -59,6 +64,7 @@ export default function AuditLog() {
   const [toDate, setToDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [appliedFrom, setAppliedFrom] = useState(defaultFromDate);
   const [appliedTo, setAppliedTo] = useState(() => new Date().toISOString().split('T')[0]);
+  const [scope, setScope] = useState(isPrivileged ? 'all' : 'self');
 
   const searchQuery = search.trim();
 
@@ -71,6 +77,7 @@ export default function AuditLog() {
 
     return api.get('/audit-logs', { params }).then(r => {
       const body = r.data;
+      if (body?.scope) setScope(body.scope);
       if (body?.pagination && Array.isArray(body.data)) {
         const tot = body.pagination.total ?? body.data.length;
         const limit = body.pagination.limit || pageSize;
@@ -112,7 +119,11 @@ export default function AuditLog() {
     <div>
       <div className="page-header">
         <h1>User Audit Log</h1>
-        <span style={{ fontSize: 13, color: '#888' }}>Total: {total} log entries</span>
+        <span style={{ fontSize: 13, color: '#888' }}>
+          {scope === 'self'
+            ? `Showing your activity only · ${total} log entries`
+            : `Total: ${total} log entries`}
+        </span>
       </div>
 
       {/* Filters */}
@@ -171,7 +182,7 @@ export default function AuditLog() {
                   </td>
                   <td style={{ fontSize: 13 }}>{log.action}</td>
                   <td style={{ fontSize: 13, fontWeight: 500 }}>{log.username || '—'}</td>
-                  <td style={{ fontSize: 12, color: '#666' }}>{new Date(log.logged_at).toLocaleString()}</td>
+                  <td style={{ fontSize: 12, color: '#666' }}>{formatDateTime(log.logged_at)}</td>
                 </tr>
               );
             })}

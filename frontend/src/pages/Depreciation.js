@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import api from '../api';
 import { toastApiFailure } from '../apiErrorHandling';
 import { useToast } from '../Toast';
+import { formatDateTime } from '../utils/dateFormat';
 
 const METHODS = ['SLM', 'WDV', 'Declining Balance'];
 const METHOD_DESC = {
@@ -472,7 +473,7 @@ function AuditTab() {
         {logs.length === 0 && <tr><td colSpan={5} style={{ textAlign: 'center', color: '#aaa', padding: 32 }}>No audit entries yet</td></tr>}
         {logs.map(l => (
           <tr key={l.id}>
-            <td style={{ fontSize: 12, color: '#6b7280' }}>{new Date(l.logged_at).toLocaleString()}</td>
+            <td style={{ fontSize: 12, color: '#6b7280' }}>{formatDateTime(l.logged_at)}</td>
             <td style={{ fontSize: 13, color: '#1565c0', fontFamily: 'monospace' }}>{l.performed_by || '—'}</td>
             <td style={{ fontWeight: 600, fontSize: 13 }}>{l.action}</td>
             <td style={{ fontSize: 13, color: '#6b7280' }}>{l.target || '—'}</td>

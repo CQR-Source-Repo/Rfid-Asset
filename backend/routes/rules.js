@@ -8,6 +8,28 @@ const {
   assertRulePayload,
 } = require('../lib/userAuthz');
 
+const DURATION_ACTIONS = new Set(['stays_at', 'not_scanned', 'is_missing']);
+
+function validateRuleFields(body) {
+  const errors = [];
+  const filterType = body.filter_type;
+  if (filterType === 'asset' && DURATION_ACTIONS.has(body.asset_action)) {
+    const raw = body.duration_value;
+    const n = raw === '' || raw == null ? NaN : Number(raw);
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+      errors.push('Duration is required and must be a whole number of 1 or more');
+    }
+  }
+  if (filterType === 'inventory') {
+    const raw = body.inventory_value;
+    const n = raw === '' || raw == null ? NaN : Number(raw);
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
+      errors.push('Inventory count is required and must be a whole number of 0 or more');
+    }
+  }
+  return errors;
+}
+
 // List rules — paginate only when both page and limit are provided (same as assets)
 router.get('/', async (req, res, next) => {
   try {
@@ -107,6 +129,11 @@ router.post('/', async (req, res, next) => {
     const payloadErr = assertRulePayload(req.authz, res, { location_id, asset_type_id });
     if (payloadErr) return payloadErr;
 
+    const fieldErrors = validateRuleFields(req.body);
+    if (fieldErrors.length) {
+      return res.status(400).json({ message: fieldErrors.join('; ') });
+    }
+
     const [result] = await db.query(
       `INSERT INTO rules (name, description, filter_type,
         location_id, include_sub_locations, asset_type_id,
@@ -151,6 +178,11 @@ router.put('/:id', async (req, res, next) => {
 
     const payloadErr = assertRulePayload(req.authz, res, { location_id, asset_type_id });
     if (payloadErr) return payloadErr;
+
+    const fieldErrors = validateRuleFields(req.body);
+    if (fieldErrors.length) {
+      return res.status(400).json({ message: fieldErrors.join('; ') });
+    }
 
     await db.query(
       `UPDATE rules SET name=?, description=?, filter_type=?,

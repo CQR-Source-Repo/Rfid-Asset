@@ -1,4 +1,4 @@
-/** Movement note recorded when a 24-character RFID tag is assigned or changed. */
+/** Movement note recorded when an RFID tag is assigned or changed. */
 const RFID_TAG_MOVEMENT_NOTE = 'RFID tagged';
 
 function normalizeRfidTag(value) {
@@ -6,19 +6,15 @@ function normalizeRfidTag(value) {
   return String(value).trim();
 }
 
+/** Any non-empty RFID value is accepted (no fixed length / hex rule). */
 function isValidRfidTag(value) {
-  return normalizeRfidTag(value).length === 24;
+  return normalizeRfidTag(value).length > 0;
 }
 
-const RFID_TAG_LENGTH_ERROR = 'RFID tag must be exactly 24 characters';
+const RFID_TAG_LENGTH_ERROR = 'RFID tag is invalid';
 
-/** If RFID is present, it must be exactly 24 characters (same rule as assets create/update). */
-function validateOptionalRfidTag(value, errors) {
-  const tag = normalizeRfidTag(value);
-  if (tag && !isValidRfidTag(tag)) {
-    errors.push(RFID_TAG_LENGTH_ERROR);
-    return false;
-  }
+/** Optional RFID: no length or character-set restriction. */
+function validateOptionalRfidTag(_value, _errors) {
   return true;
 }
 

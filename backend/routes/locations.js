@@ -240,6 +240,35 @@ router.put('/:id', requireModify('location'), optionalImageUpload('locations'), 
   }
 });
 
+/** Expand location id(s) to include all descendant sub-locations. */
+async function expandLocationSubtree(ids) {
+  const roots = (Array.isArray(ids) ? ids : [ids]).map(Number).filter((n) => Number.isFinite(n));
+  if (!roots.length) return [];
+  const [all] = await db.query('SELECT id, parent_id FROM locations');
+  const result = new Set(roots);
+  const addChildren = (pid) => {
+    for (const loc of all) {
+      if (Number(loc.parent_id) === Number(pid) && !result.has(loc.id)) {
+        result.add(loc.id);
+        addChildren(loc.id);
+      }
+    }
+  };
+  roots.forEach(addChildren);
+  return [...result];
+}
+
+async function countAssetsInLocationSubtree(ids) {
+  const subtree = await expandLocationSubtree(ids);
+  if (!subtree.length) return 0;
+  const placeholders = subtree.map(() => '?').join(',');
+  const [[{ count }]] = await db.query(
+    `SELECT COUNT(*) AS count FROM assets WHERE current_location_id IN (${placeholders})`,
+    subtree
+  );
+  return Number(count) || 0;
+}
+
 router.delete('/bulk', requireDelete('location'), async (req, res, next) => {
   try {
     const { ids } = req.body;
@@ -249,6 +278,13 @@ router.delete('/bulk', requireDelete('location'), async (req, res, next) => {
     for (const rawId of ids) {
       const locErr = assertLocationAccess(req.authz, res, rawId);
       if (locErr) return locErr;
+    }
+
+    const assetCount = await countAssetsInLocationSubtree(ids);
+    if (assetCount > 0) {
+      return res.status(400).json({
+        message: `Cannot delete: ${assetCount} asset(s) are still assigned to this location or its sub-locations. Move or reassign those assets first.`,
+      });
     }
 
     const placeholders = ids.map(() => '?').join(',');
@@ -271,6 +307,14 @@ router.delete('/:id', requireDelete('location'), async (req, res, next) => {
 
     const [rows] = await db.query('SELECT name, image_url FROM locations WHERE id = ?', [req.params.id]);
     if (!rows.length) return res.status(404).json({ message: 'Not found' });
+
+    const assetCount = await countAssetsInLocationSubtree([req.params.id]);
+    if (assetCount > 0) {
+      return res.status(400).json({
+        message: `Cannot delete "${rows[0].name}": ${assetCount} asset(s) are still assigned to this location or its sub-locations. Move or reassign those assets first.`,
+      });
+    }
+
     await cleanupLocationImageOnDelete(rows[0]);
     await db.query('DELETE FROM locations WHERE id = ?', [req.params.id]);
     await audit.log('Location', 'Deleted', `Location "${rows[0].name}" was deleted`, req.auditUser, req.auditUserId);

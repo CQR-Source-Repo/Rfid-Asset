@@ -19,6 +19,9 @@ const {
   slimLocationPreviewRow,
   slimAssetTypePreviewRow,
   withTransaction,
+  parseListOptionValues,
+  mergeListOptionValues,
+  ensureAttributeListOptions,
 } = require('../lib/importHelpers');
 const {
   normalizeName,
@@ -29,8 +32,11 @@ const {
   loadLocationRows,
   withLocationNameLock,
 } = require('../services/locationNameService');
-const { findAssetTypeNameConflict } = require('../lib/assetTypeName');
 const { requireModify } = require('../middleware/requireAuthz');
+const authorizeRoles = require('../middleware/authorizeRoles');
+
+// Import Manager is admin / super_admin only (W-NAV-004)
+router.use(authorizeRoles('super_admin', 'admin'));
 
 const VALID_ASSET_STATUSES = new Set(['active', 'inactive', 'maintenance']);
 
@@ -96,6 +102,22 @@ function collectMissingNames(rows, nameKey, nameMap) {
   return [...missing];
 }
 
+/** Parent types referenced in the file but not in DB and not imported as their own row. */
+function collectMissingParentTypeNames(rows, nameMap) {
+  const namesInFile = new Set(
+    rows.map((row) => (row.name || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const missing = new Set();
+  rows.forEach((row) => {
+    const parent = (row.parent_name || '').trim();
+    if (!parent) return;
+    if (findInNameMap(parent, nameMap)) return;
+    if (namesInFile.has(parent.toLowerCase())) return;
+    missing.add(parent);
+  });
+  return [...missing];
+}
+
 async function bulkInsertIgnoreNames(conn, table, names, description = null) {
   const unique = [...new Set(names.map((n) => n.trim()).filter(Boolean))];
   if (!unique.length) return 0;
@@ -131,28 +153,77 @@ async function bulkInsertIgnoreNames(conn, table, names, description = null) {
 }
 
 async function bulkEnsureTypeAttributes(conn, rows, typeNameMap) {
-  const [existingAttrs] = await conn.query('SELECT asset_type_id, name FROM asset_type_attributes');
-  const existingKeys = new Set(existingAttrs.map((a) => `${a.asset_type_id}:${String(a.name).trim().toLowerCase()}`));
+  const [existingAttrs] = await conn.query(
+    'SELECT id, asset_type_id, name, attr_type FROM asset_type_attributes'
+  );
+  const existingKeys = new Set(
+    existingAttrs.map((a) => `${a.asset_type_id}:${String(a.name).trim().toLowerCase()}`)
+  );
+  const attrIdByKey = new Map(
+    existingAttrs.map((a) => [
+      `${a.asset_type_id}:${String(a.name).trim().toLowerCase()}`,
+      { id: a.id, attr_type: a.attr_type },
+    ])
+  );
   const pending = new Map();
+  const listOptionsByKey = new Map();
+
   for (const row of rows) {
     if (!row.asset_type?.trim() || !row.attrTypes) continue;
     const type = findInNameMap(row.asset_type, typeNameMap);
     if (!type) continue;
     for (const [attrName, attrType] of Object.entries(row.attrTypes)) {
       const key = `${type.id}:${attrName.trim().toLowerCase()}`;
-      if (existingKeys.has(key) || pending.has(key)) continue;
-      pending.set(key, { typeId: type.id, attrName, attrType: attrType || 'string' });
+      const resolvedType = attrType || 'string';
+      if (!existingKeys.has(key) && !pending.has(key)) {
+        pending.set(key, { typeId: type.id, attrName, attrType: resolvedType });
+      }
+      if (resolvedType === 'list') {
+        const cellOpts = parseListOptionValues(row.attributes?.[attrName]);
+        if (cellOpts.length) {
+          listOptionsByKey.set(
+            key,
+            mergeListOptionValues(listOptionsByKey.get(key) || [], cellOpts)
+          );
+        }
+      }
     }
   }
+
   const entries = [...pending.values()];
-  if (!entries.length) return;
-  for (const batch of chunkArray(entries, 100)) {
-    const placeholders = batch.map(() => '(?,?,?)').join(',');
-    const vals = batch.flatMap((e) => [e.typeId, e.attrName, e.attrType]);
-    await conn.query(
-      `INSERT IGNORE INTO asset_type_attributes (asset_type_id, name, attr_type) VALUES ${placeholders}`,
-      vals
-    );
+  if (entries.length) {
+    for (const batch of chunkArray(entries, 100)) {
+      const placeholders = batch.map(() => '(?,?,?)').join(',');
+      const vals = batch.flatMap((e) => [e.typeId, e.attrName, e.attrType]);
+      await conn.query(
+        `INSERT IGNORE INTO asset_type_attributes (asset_type_id, name, attr_type) VALUES ${placeholders}`,
+        vals
+      );
+    }
+  }
+
+  if (!listOptionsByKey.size) return;
+
+  const typeIds = [
+    ...new Set(
+      [...listOptionsByKey.keys()].map((k) => Number(String(k).split(':')[0])).filter(Boolean)
+    ),
+  ];
+  if (!typeIds.length) return;
+  const [fresh] = await conn.query(
+    `SELECT id, asset_type_id, name, attr_type FROM asset_type_attributes WHERE asset_type_id IN (${typeIds
+      .map(() => '?')
+      .join(',')})`,
+    typeIds
+  );
+  for (const a of fresh) {
+    const key = `${a.asset_type_id}:${String(a.name).trim().toLowerCase()}`;
+    attrIdByKey.set(key, { id: a.id, attr_type: a.attr_type });
+  }
+  for (const [key, options] of listOptionsByKey) {
+    const meta = attrIdByKey.get(key);
+    if (!meta?.id || meta.attr_type !== 'list') continue;
+    await ensureAttributeListOptions(conn, meta.id, options);
   }
 }
 
@@ -330,75 +401,318 @@ async function executeLocationsBatch(rows) {
   return { inserted, updated, skipped, errors };
 }
 
-async function executeAssetTypesBatch(rows) {
-  let inserted = 0;
-  let updated = 0;
-  let errors = 0;
+function coerceAttrDefaultValue(raw, attrType) {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  if (attrType === 'date') return normalizeImportDate(trimmed) || trimmed;
+  return trimmed;
+}
 
-  const nameToId = {};
-  const [existingTypes] = await db.query('SELECT id, name FROM asset_types');
-  existingTypes.forEach((t) => {
-    nameToId[t.name.toLowerCase()] = t.id;
-  });
+/** Normalize asset-type import attrs to [{ name, type, default_value, list_options }] (UI sends object + attrTypes). */
+function normalizeAssetTypeAttributeDefs(row) {
+  if (!row) return [];
+  const attrs = row.attributes;
+  if (Array.isArray(attrs)) {
+    return attrs
+      .map((attr) => {
+        const name = String(attr?.name || '').trim();
+        if (!name) return null;
+        const type = attr?.type || attr?.attr_type || 'string';
+        const rawDefault = attr?.default_value ?? attr?.value ?? null;
+        const explicitOptions = Array.isArray(attr?.list_options)
+          ? mergeListOptionValues(attr.list_options)
+          : [];
+        const list_options =
+          type === 'list'
+            ? mergeListOptionValues(explicitOptions, parseListOptionValues(rawDefault))
+            : [];
+        return {
+          name,
+          type,
+          // List cells carry option definitions (yes,no), not a scalar default.
+          default_value:
+            type === 'list' ? null : coerceAttrDefaultValue(rawDefault, type),
+          list_options,
+        };
+      })
+      .filter(Boolean);
+  }
 
-  const valid = rows.filter((r) => r._status !== 'error');
-  errors += rows.length - valid.length;
+  const types = row.attrTypes && typeof row.attrTypes === 'object' ? row.attrTypes : {};
+  const values = attrs && typeof attrs === 'object' ? attrs : {};
+  const names = new Set([...Object.keys(types), ...Object.keys(values)]);
+  return [...names]
+    .map((name) => {
+      const trimmed = String(name || '').trim();
+      if (!trimmed) return null;
+      const type = types[name] || 'string';
+      const rawDefault = values[name];
+      const list_options = type === 'list' ? parseListOptionValues(rawDefault) : [];
+      return {
+        name: trimmed,
+        type,
+        default_value:
+          type === 'list' ? null : coerceAttrDefaultValue(rawDefault, type),
+        list_options,
+      };
+    })
+    .filter(Boolean);
+}
 
-  for (const row of valid) {
-    try {
-      let parentId = null;
-      if (row.parent_name && row.parent_name.trim()) {
-        parentId = nameToId[row.parent_name.trim().toLowerCase()] || null;
-      }
+/** One UPDATE for many rows: SET col = CASE id WHEN ? THEN ? ... END */
+async function bulkCaseUpdate(conn, table, idColumn, updates, columns) {
+  if (!updates.length) return;
+  for (const batch of chunkArray(updates, 150)) {
+    const ids = batch.map((u) => u.id);
+    const sets = [];
+    const params = [];
+    columns.forEach((col) => {
+      const whens = batch.map(() => 'WHEN ? THEN ?').join(' ');
+      sets.push(`${col} = CASE ${idColumn} ${whens} END`);
+      batch.forEach((u) => {
+        params.push(u.id, u[col]);
+      });
+    });
+    params.push(...ids);
+    await conn.query(
+      `UPDATE ${table} SET ${sets.join(', ')} WHERE ${idColumn} IN (${ids.map(() => '?').join(',')})`,
+      params
+    );
+  }
+}
 
-      if (row._status === 'update') {
-        await db.query(
-          'UPDATE asset_types SET description=?, parent_id=? WHERE id=?',
-          [row.description || null, parentId, row._existingId]
+/** Bulk upsert attribute defs for many types (1 read + few writes). */
+async function bulkUpsertTypeAttributes(conn, jobs) {
+  if (!jobs.length) return;
+
+  const typeIds = [...new Set(jobs.map((j) => Number(j.typeId)).filter(Boolean))];
+  const existingByKey = new Map();
+  if (typeIds.length) {
+    const [existing] = await conn.query(
+      `SELECT id, asset_type_id, name FROM asset_type_attributes WHERE asset_type_id IN (${typeIds.map(() => '?').join(',')})`,
+      typeIds
+    );
+    existing.forEach((a) => {
+      existingByKey.set(
+        `${Number(a.asset_type_id)}|${String(a.name || '').trim().toLowerCase()}`,
+        a.id
+      );
+    });
+  }
+
+  const toInsert = [];
+  const toUpdate = [];
+  const listOptionsByKey = new Map();
+
+  for (const { typeId, row } of jobs) {
+    const tid = Number(typeId);
+    for (const attr of normalizeAssetTypeAttributeDefs(row)) {
+      const key = `${tid}|${attr.name.toLowerCase()}`;
+      const existingId = existingByKey.get(key);
+      const attrType = attr.type || 'string';
+      if (attrType === 'list' && attr.list_options?.length) {
+        listOptionsByKey.set(
+          key,
+          mergeListOptionValues(listOptionsByKey.get(key) || [], attr.list_options)
         );
-        updated++;
-        if (row.attributes && row.attributes.length) {
-          for (const attr of row.attributes) {
-            await db.query(
-              'INSERT IGNORE INTO asset_type_attributes (asset_type_id, name, attr_type) VALUES (?,?,?)',
-              [row._existingId, attr.name, attr.type || 'string']
-            );
-          }
-        }
-      } else {
-        const typeName = (row.name || '').trim();
-        const conflict = await findAssetTypeNameConflict(db, typeName);
-        if (conflict) {
-          errors++;
-          continue;
-        }
-        const [result] = await db.query(
-          'INSERT INTO asset_types (name, description, parent_id) VALUES (?,?,?)',
-          [typeName, row.description || null, parentId]
-        );
-        nameToId[typeName.toLowerCase()] = result.insertId;
-        if (row.attributes && row.attributes.length) {
-          const attrRows = row.attributes.map((attr) => [
-            result.insertId,
-            attr.name,
-            attr.type || 'string',
-          ]);
-          for (const batch of chunkArray(attrRows, 50)) {
-            const placeholders = batch.map(() => '(?,?,?)').join(',');
-            await db.query(
-              `INSERT IGNORE INTO asset_type_attributes (asset_type_id, name, attr_type) VALUES ${placeholders}`,
-              batch.flat()
-            );
-          }
-        }
-        inserted++;
       }
-    } catch {
-      errors++;
+      if (existingId && existingId !== true) {
+        toUpdate.push({
+          id: existingId,
+          attr_type: attrType,
+          default_value: attr.default_value,
+          hasDefault: attrType !== 'list' && attr.default_value != null,
+        });
+      } else if (!existingId) {
+        toInsert.push([tid, attr.name, attrType, attrType === 'list' ? null : attr.default_value]);
+        existingByKey.set(key, true);
+      }
     }
   }
 
-  return { inserted, updated, errors };
+  for (const batch of chunkArray(toInsert, 150)) {
+    const placeholders = batch.map(() => '(?,?,?,?)').join(',');
+    await conn.query(
+      `INSERT INTO asset_type_attributes (asset_type_id, name, attr_type, default_value) VALUES ${placeholders}`,
+      batch.flat()
+    );
+  }
+
+  const withDefault = toUpdate.filter((u) => u.hasDefault);
+  const typeOnly = toUpdate.filter((u) => !u.hasDefault);
+  if (withDefault.length) {
+    await bulkCaseUpdate(conn, 'asset_type_attributes', 'id', withDefault, [
+      'attr_type',
+      'default_value',
+    ]);
+  }
+  if (typeOnly.length) {
+    await bulkCaseUpdate(conn, 'asset_type_attributes', 'id', typeOnly, ['attr_type']);
+  }
+
+  if (!listOptionsByKey.size || !typeIds.length) return;
+
+  const [fresh] = await conn.query(
+    `SELECT id, asset_type_id, name, attr_type FROM asset_type_attributes WHERE asset_type_id IN (${typeIds
+      .map(() => '?')
+      .join(',')})`,
+    typeIds
+  );
+  for (const a of fresh) {
+    const key = `${Number(a.asset_type_id)}|${String(a.name || '').trim().toLowerCase()}`;
+    existingByKey.set(key, a.id);
+  }
+  for (const [key, options] of listOptionsByKey) {
+    const attrId = existingByKey.get(key);
+    if (!attrId || attrId === true) continue;
+    await ensureAttributeListOptions(conn, attrId, options);
+  }
+}
+
+function buildAssetTypePreviewRows(rows, existing) {
+  const nameMap = buildNameMap(existing);
+  const namesInFile = new Set(
+    rows.map((row) => (row.name || '').trim().toLowerCase()).filter(Boolean)
+  );
+
+  const result = rows.map((row) => {
+    const name = (row.name || '').trim();
+    const errors = [];
+    if (!name) errors.push('Asset type name is required');
+
+    const existingMatch = findInNameMap(name, nameMap);
+
+    let parentMatch = null;
+    let parentFix = null;
+    if (row.parent_name && row.parent_name.trim()) {
+      const parentName = row.parent_name.trim();
+      parentMatch = findInNameMap(parentName, nameMap);
+      if (!parentMatch) {
+        if (!namesInFile.has(parentName.toLowerCase())) {
+          errors.push(`Parent type "${row.parent_name}" not found`);
+        }
+      } else if (parentMatch.name.toLowerCase() !== parentName.toLowerCase()) {
+        parentFix = parentMatch.name;
+      }
+    }
+
+    return slimAssetTypePreviewRow({
+      name: row.name,
+      parent_name: row.parent_name,
+      description: row.description,
+      attributes: row.attributes,
+      attrTypes: row.attrTypes,
+      _status: errors.length ? 'error' : existingMatch ? 'update' : 'insert',
+      _errors: errors,
+      _parentFix: parentFix,
+      _parentId: parentMatch ? parentMatch.id : null,
+      _existingId: existingMatch ? existingMatch.id : null,
+    });
+  });
+
+  markAssetTypeNameDuplicatesInFile(result);
+  return result;
+}
+
+async function executeAssetTypesBatch(rows) {
+  return withTransaction(db, async (conn) => {
+    let inserted = 0;
+    let updated = 0;
+    let errors = 0;
+
+    const nameToId = {};
+    const [existingTypes] = await conn.query('SELECT id, name FROM asset_types');
+    existingTypes.forEach((t) => {
+      nameToId[String(t.name).toLowerCase()] = t.id;
+    });
+
+    const valid = rows.filter((r) => r._status !== 'error');
+    errors += rows.length - valid.length;
+
+    const resolveParentId = (row) => {
+      const parentName = (row.parent_name || '').trim();
+      if (!parentName) return { ok: true, parentId: null };
+      const parentId = nameToId[parentName.toLowerCase()];
+      if (parentId && parentId !== 'pending') return { ok: true, parentId };
+      return { ok: false, parentId: null };
+    };
+
+    const attrJobs = [];
+    let pendingInserts = valid.filter((r) => r._status !== 'update');
+    const updateRows = valid.filter((r) => r._status === 'update');
+
+    // Level-order multi-row inserts (parents before children; 1 query per level).
+    let guard = pendingInserts.length + 1;
+    while (pendingInserts.length && guard-- > 0) {
+      const ready = [];
+      const deferred = [];
+      for (const row of pendingInserts) {
+        const { ok, parentId } = resolveParentId(row);
+        if (ok) ready.push({ row, parentId });
+        else deferred.push(row);
+      }
+      if (!ready.length) {
+        errors += deferred.length;
+        break;
+      }
+
+      const insertable = [];
+      for (const item of ready) {
+        const typeName = (item.row.name || '').trim();
+        const key = typeName.toLowerCase();
+        if (!typeName || nameToId[key]) {
+          errors++;
+          continue;
+        }
+        nameToId[key] = 'pending';
+        insertable.push({ ...item, typeName, key });
+      }
+
+      if (insertable.length) {
+        const [result] = await conn.query(
+          `INSERT INTO asset_types (name, description, parent_id) VALUES ${insertable
+            .map(() => '(?,?,?)')
+            .join(',')}`,
+          insertable.flatMap((i) => [i.typeName, i.row.description || null, i.parentId])
+        );
+        let nextId = Number(result.insertId);
+        for (const item of insertable) {
+          nameToId[item.key] = nextId;
+          attrJobs.push({ typeId: nextId, row: item.row });
+          inserted++;
+          nextId += 1;
+        }
+      }
+
+      pendingInserts = deferred;
+    }
+
+    const typeUpdates = [];
+    for (const row of updateRows) {
+      const { ok, parentId } = resolveParentId(row);
+      if (!ok || !row._existingId) {
+        errors++;
+        continue;
+      }
+      typeUpdates.push({
+        id: row._existingId,
+        description: row.description || null,
+        parent_id: parentId,
+      });
+      attrJobs.push({ typeId: row._existingId, row });
+      updated++;
+    }
+    if (typeUpdates.length) {
+      await bulkCaseUpdate(conn, 'asset_types', 'id', typeUpdates, [
+        'description',
+        'parent_id',
+      ]);
+    }
+
+    await bulkUpsertTypeAttributes(conn, attrJobs);
+    return { inserted, updated, errors };
+  });
 }
 
 // ── Locations ──────────────────────────────────────────────────
@@ -484,56 +798,63 @@ router.post('/locations/execute', requireModify('location'), async (req, res) =>
 
 // ── Asset types ────────────────────────────────────────────────
 
-router.post('/asset-types/preview', requireModify('asset_type'), async (req, res) => {
-  const { rows } = req.body;
+router.post('/asset-types/check', requireModify('asset_type'), async (req, res) => {
+  const rows = req.body.rows || [];
   const [existing] = await db.query('SELECT id, name FROM asset_types');
-  const nameMap = buildNameMap(existing);
+  res.json({
+    missingParents: collectMissingParentTypeNames(rows, buildNameMap(existing)),
+  });
+});
 
-  const result = rows.map((row) => {
-    const name = (row.name || '').trim();
-    const errors = [];
-    if (!name) errors.push('Asset type name is required');
+router.post('/asset-types/smartfix', requireModify('asset_type'), async (req, res) => {
+  const rows = req.body.rows || [];
+  let createdParents = [];
+  let previewRows = [];
 
-    const existingMatch = findInNameMap(name, nameMap);
-
-    let parentMatch = null;
-    let parentFix = null;
-    if (row.parent_name && row.parent_name.trim()) {
-      parentMatch = findInNameMap(row.parent_name.trim(), nameMap);
-      if (!parentMatch) errors.push(`Parent type "${row.parent_name}" not found`);
-      else if (parentMatch.name.toLowerCase() !== row.parent_name.trim().toLowerCase()) {
-        parentFix = parentMatch.name;
-      }
+  await withTransaction(db, async (conn) => {
+    const [existing] = await conn.query('SELECT id, name FROM asset_types');
+    const nameMap = buildNameMap(existing);
+    const missing = collectMissingParentTypeNames(rows, nameMap);
+    if (missing.length) {
+      await bulkInsertIgnoreNames(conn, 'asset_types', missing);
+      createdParents = missing;
     }
-
-    return slimAssetTypePreviewRow({
-      name: row.name,
-      parent_name: row.parent_name,
-      description: row.description,
-      attributes: row.attributes,
-      _status: errors.length ? 'error' : existingMatch ? 'update' : 'insert',
-      _errors: errors,
-      _parentFix: parentFix,
-      _parentId: parentMatch ? parentMatch.id : null,
-      _existingId: existingMatch ? existingMatch.id : null,
-    });
+    const [after] = missing.length
+      ? await conn.query('SELECT id, name FROM asset_types')
+      : [existing];
+    previewRows = buildAssetTypePreviewRows(rows, after);
   });
 
-  markAssetTypeNameDuplicatesInFile(result);
-  res.json(result);
+  res.json({ createdParents, rows: previewRows, missingParents: [] });
+});
+
+router.post('/asset-types/preview', requireModify('asset_type'), async (req, res) => {
+  const rows = req.body.rows || [];
+  const [existing] = await db.query('SELECT id, name FROM asset_types');
+  const nameMap = buildNameMap(existing);
+  const missingParents = collectMissingParentTypeNames(rows, nameMap);
+  // Skip building full preview when Smart Fix is needed — saves work + payload.
+  if (missingParents.length) {
+    return res.json({ rows: [], missingParents });
+  }
+  res.json({
+    rows: buildAssetTypePreviewRows(rows, existing),
+    missingParents: [],
+  });
 });
 
 router.post('/asset-types/execute', requireModify('asset_type'), async (req, res) => {
   const { rows } = req.body;
   const stats = await executeAssetTypesBatch(rows);
-  await audit.log(
+  res.json(stats);
+  // Don't hold the client on audit write latency.
+  audit.log(
     'Import',
     'Import',
     `Asset types imported: ${stats.inserted} inserted, ${stats.updated} updated, ${stats.errors} errors`,
     req.auditUser,
     req.auditUserId
   );
-  res.json(stats);
 });
 
 // ── Assets: check / smartfix / preview / execute ───────────────
@@ -655,7 +976,15 @@ router.post('/assets/execute', requireModify('asset'), async (req, res) => {
   const ctx = await buildAssetImportContext();
   const validated = rows.map((row) => validateAssetImportRow(row, ctx));
   markImportRowDuplicates(validated);
-  const stats = await executeAssetsImport(db, validated);
+  let stats;
+  try {
+    stats = await executeAssetsImport(db, validated);
+  } catch (err) {
+    if (err.body && err.code === 'ASSET_LICENSE_LIMIT') {
+      return res.status(err.status || 403).json(err.body);
+    }
+    throw err;
+  }
   await audit.log(
     'Import',
     'Import',

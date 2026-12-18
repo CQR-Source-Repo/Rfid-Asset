@@ -68,6 +68,8 @@ router.post('/', async (req, res) => {
     assetsMissing: summary.assetsMissing,
     assetsFound: summary.assetsFound,
     unknownReaders: summary.unknownReaders,
+    unlicensedReaders: summary.unlicensedReaders || [],
+    unlicensedReadCount: summary.unlicensedReadCount || 0,
   });
 });
 

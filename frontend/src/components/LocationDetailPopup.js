@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { resolveImageUrl } from "../utils/imageUrl";
+import { formatDate } from "../utils/dateFormat";
 
 const locationThumbStyle = {
   width: 90,
@@ -63,7 +64,8 @@ export default function LocationDetailPopup({
   const recentTx = detail?.recentTx ?? detail?.recent_transactions ?? [];
   const recentAlerts = detail?.recentAlerts ?? detail?.recent_alerts ?? [];
   const total = detail?.total ?? detail?.asset_count ?? 0;
-  const missing = detail?.missing_assets ?? detail?.missing ?? 0;
+  const untagged = detail?.untagged_assets ?? detail?.untagged ?? 0;
+  const locationType = detail?.location_type ?? detail?.loc?.location_type_name ?? '—';
 
   return (
     <div
@@ -148,7 +150,7 @@ export default function LocationDetailPopup({
                   >
                     Type
                   </span>
-                  : Default
+                  : {locationType}
                 </div>
                 <div>
                   <span
@@ -174,9 +176,9 @@ export default function LocationDetailPopup({
                   </span>
                   :{" "}
                   <strong
-                    style={{ color: missing > 0 ? "#e53e3e" : "#276749" }}
+                    style={{ color: untagged > 0 ? "#d97706" : "#276749" }}
                   >
-                    {missing}
+                    {untagged}
                   </strong>
                 </div>
               </div>
@@ -278,22 +280,30 @@ export default function LocationDetailPopup({
                     No transactions
                   </div>
                 )}
-                {recentTx.map((t, i) => (
-                  <div
-                    key={i}
-                    style={{ fontSize: 12, color: "#444", marginBottom: 8 }}
-                  >
-                    <span style={{ fontWeight: 500 }}>
-                      {t.asset_code || t.asset_name}
-                    </span>{" "}
-                    {t.from_loc ? "OUT" : "IN"}{" "}
-                    {new Date(t.moved_at).toLocaleDateString("en-GB", {
-                      day: "2-digit",
-                      month: "short",
-                      year: "numeric",
-                    })}
-                  </div>
-                ))}
+                {recentTx.map((t, i) => {
+                  const toId = t.to_location_id != null ? Number(t.to_location_id) : null;
+                  const fromId = t.from_location_id != null ? Number(t.from_location_id) : null;
+                  const direction =
+                    toId === Number(locationId) && fromId !== Number(locationId)
+                      ? "IN"
+                      : fromId === Number(locationId) && toId !== Number(locationId)
+                        ? "OUT"
+                        : toId === Number(locationId)
+                          ? "IN"
+                          : "OUT";
+                  return (
+                    <div
+                      key={t.id ?? `${t.asset_code}-${t.moved_at}-${i}`}
+                      style={{ fontSize: 12, color: "#444", marginBottom: 8 }}
+                    >
+                      <span style={{ fontWeight: 500 }}>
+                        {t.asset_code || t.asset_name}
+                      </span>{" "}
+                      {direction}{" "}
+                      {formatDate(t.moved_at)}
+                    </div>
+                  );
+                })}
               </div>
               <div style={{ padding: 14 }}>
                 <div

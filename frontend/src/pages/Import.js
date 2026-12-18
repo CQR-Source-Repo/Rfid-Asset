@@ -95,17 +95,18 @@ const SAMPLE_CONFIG = {
       { label: 'Attribute1', required: false },
       { label: 'Attribute2', required: false },
     ],
-    exampleRow: ['SN-10001', 'Office Laptop 01', 'E280-001', 'Laptop', 'RFID', 'Acme Supplies', 'Main Warehouse', 'active', 'Sample row', 'Value 1', 'Value 2'],
+    exampleRow: ['SN-10001', 'Office Laptop 01', '', 'Laptop', 'RFID', 'Acme Supplies', 'Main Warehouse', 'active', 'Sample row', 'Value 1', 'Value 2'],
   },
   'asset-types': {
     headers: [
       { label: 'Asset Type', required: true },
       { label: 'Parent Asset Type', required: false },
       { label: 'Description', required: false },
-      { label: 'Attribute1', required: false },
-      { label: 'Attribute2', required: false },
+      { label: 'Warranty', required: false },
+      { label: 'Brand', required: false },
     ],
-    exampleRow: ['Laptop', 'IT Equipment', 'Company laptops', 'Warranty', 'Brand'],
+    // For List type in the mapper, put comma-separated options in the cell (e.g. yes,no).
+    exampleRow: ['Laptop', 'IT Equipment', 'Company laptops', 'yes,no', 'Dell,HP,Lenovo'],
   },
   locations: {
     headers: [
@@ -159,6 +160,7 @@ function StatusBadge({ status }) {
 // ── Smart Fix Dialog ───────────────────────────────────────────
 function SmartFixDialog({
   missingTypes,
+  missingParents,
   missingLocations,
   missingTagTypes,
   missingVendors,
@@ -169,16 +171,23 @@ function SmartFixDialog({
 }) {
   const columns = [
     { label: 'Asset Types', items: missingTypes || [] },
+    { label: 'Parent Asset Types', items: missingParents || [] },
     { label: 'Locations', items: missingLocations || [] },
     { label: 'Tag Types', items: missingTagTypes || [] },
     { label: 'Vendors', items: missingVendors || [] },
     { label: 'Attributes', items: attributeCols || [] },
-  ];
+  ].filter((c) => c.items.length > 0);
   const totalMissing =
     (missingTypes?.length || 0) +
+    (missingParents?.length || 0) +
     (missingLocations?.length || 0) +
     (missingTagTypes?.length || 0) +
     (missingVendors?.length || 0);
+  const colCount = Math.max(columns.length, 1);
+  const createLabels = columns
+    .filter((c) => c.label !== 'Attributes')
+    .map((c) => c.label)
+    .join(', ');
   return (
     <div className="modal-overlay" style={{ zIndex: 300 }}>
       <div style={{ background: '#fff', borderRadius: 8, width: 900, maxWidth: '95vw', boxShadow: '0 4px 24px rgba(0,0,0,0.18)', overflow: 'hidden' }}>
@@ -188,24 +197,23 @@ function SmartFixDialog({
           </span>
           <button onClick={onAbort} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 16, color: '#888' }}>×</button>
         </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', borderBottom: '1px solid #e2e8f0' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: `repeat(${colCount}, 1fr)`, borderBottom: '1px solid #e2e8f0' }}>
           {columns.map(({ label, items }) => (
             <div key={label} style={{ borderRight: '1px solid #e2e8f0' }}>
               <div style={{ fontWeight: 600, fontSize: 13, padding: '8px 12px', borderBottom: '1px solid #e2e8f0', background: '#fafafa' }}>{label}</div>
               <div style={{ minHeight: 200, maxHeight: 260, overflowY: 'auto' }}>
-                {items.length === 0 ? (
-                  <div style={{ padding: '8px 12px', fontSize: 12, color: '#aaa' }}>—</div>
-                ) : (
-                  items.map((item, i) => (
-                    <div key={i} style={{ padding: '6px 12px', fontSize: 13, background: i === 0 ? '#fffde7' : 'inherit', borderBottom: '1px solid #f7f8fc' }}>{item}</div>
-                  ))
-                )}
+                {items.map((item, i) => (
+                  <div key={i} style={{ padding: '6px 12px', fontSize: 13, background: i === 0 ? '#fffde7' : 'inherit', borderBottom: '1px solid #f7f8fc' }}>{item}</div>
+                ))}
               </div>
             </div>
           ))}
         </div>
         <div style={{ padding: '12px 16px' }}>
-          <div style={{ fontSize: 12, color: '#666', marginBottom: 12 }}>* Smart Fix will create missing Asset Types, Locations, Tag Types, Vendors, and attribute definitions</div>
+          <div style={{ fontSize: 12, color: '#666', marginBottom: 12 }}>
+            * Smart Fix will create missing {createLabels || 'master records'}
+            {attributeCols?.length ? ' and attribute definitions' : ''}
+          </div>
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button className="btn btn-primary btn-sm" onClick={onSmartFix}>Smart Fix</button>
             <button className="btn btn-secondary btn-sm" onClick={onIgnore}>Ignore</button>
@@ -527,9 +535,34 @@ function ImportWizard({ title, fields, endpoint }) {
     return { unmapped, mapped };
   };
 
+  const beginBusy = (message) => {
+    setLoading(true);
+    setImportProgress(message);
+  };
+
+  const endBusy = () => {
+    setLoading(false);
+    setImportProgress(null);
+  };
+
+  const normalizePreviewPayload = (data) => {
+    if (Array.isArray(data)) return { rows: data, missingParents: [] };
+    return {
+      rows: Array.isArray(data?.rows) ? data.rows : [],
+      missingParents: data?.missingParents || [],
+    };
+  };
+
+  const applyPreviewRows = (rows, unmapped) => {
+    setPreview(rows);
+    setAttrCols(unmapped || []);
+    setStep(3);
+  };
+
   const runPreview = async (mapped, unmapped) => {
     try {
       if (endpoint === 'assets') {
+        setImportProgress('Loading masters…');
         const [tt, vv] = await Promise.all([getTagTypes(), getVendors()]);
         setTagTypes(tt.data || []);
         setVendors(vv.data || []);
@@ -538,19 +571,23 @@ function ImportWizard({ title, fields, endpoint }) {
       const totalBatches = Math.ceil(mapped.length / IMPORT_BATCH_SIZE) || 1;
       for (let i = 0; i < mapped.length; i += IMPORT_BATCH_SIZE) {
         const batchIndex = Math.floor(i / IMPORT_BATCH_SIZE) + 1;
-        if (totalBatches > 1) {
-          setImportProgress(`Preview batch ${batchIndex} of ${totalBatches}…`);
-        }
+        setImportProgress(
+          totalBatches > 1
+            ? `Building preview · batch ${batchIndex} of ${totalBatches}…`
+            : 'Building preview…'
+        );
         const chunk = mapped.slice(i, i + IMPORT_BATCH_SIZE);
         const res = await api.post(`/import/${endpoint}/preview`, { rows: chunk });
-        combined.push(...res.data);
+        const { rows } = normalizePreviewPayload(res.data);
+        combined.push(...rows);
       }
       if (endpoint === 'assets') markImportFileDuplicates(combined);
-      setPreview(combined);
-      setAttrCols(unmapped || []);
-      setStep(3);
-    } catch (e) { toastApiFailure(e, 'Import · Preview'); }
-    finally { setImportProgress(null); }
+      applyPreviewRows(combined, unmapped);
+      return { missingParents: [] };
+    } catch (e) {
+      toastApiFailure(e, 'Import · Preview');
+      return { missingParents: [] };
+    }
   };
 
   const handlePreviewClick = async () => {
@@ -563,16 +600,55 @@ function ImportWizard({ title, fields, endpoint }) {
       );
       return;
     }
-    if (endpoint !== 'assets') {
-      setLoading(true);
+    if (endpoint !== 'assets' && endpoint !== 'asset-types') {
+      beginBusy('Building preview…');
       const { mapped, unmapped } = buildMappedRows();
       await runPreview(mapped, unmapped);
-      setLoading(false);
+      endBusy();
       return;
     }
-    setLoading(true);
     const { unmapped, mapped } = buildMappedRows();
     try {
+      if (endpoint === 'asset-types') {
+        // Single round-trip: preview also returns missingParents for Smart Fix.
+        beginBusy('Building preview…');
+        const combined = [];
+        let missingParents = [];
+        const totalBatches = Math.ceil(mapped.length / IMPORT_BATCH_SIZE) || 1;
+        for (let i = 0; i < mapped.length; i += IMPORT_BATCH_SIZE) {
+          const batchIndex = Math.floor(i / IMPORT_BATCH_SIZE) + 1;
+          setImportProgress(
+            totalBatches > 1
+              ? `Building preview · batch ${batchIndex} of ${totalBatches}…`
+              : 'Building preview…'
+          );
+          const chunk = mapped.slice(i, i + IMPORT_BATCH_SIZE);
+          const res = await api.post('/import/asset-types/preview', { rows: chunk });
+          const payload = normalizePreviewPayload(res.data);
+          if (payload.missingParents.length) {
+            missingParents = [...new Set([...missingParents, ...payload.missingParents])];
+          }
+          combined.push(...payload.rows);
+        }
+        if (missingParents.length > 0) {
+          setSmartFixDialog({
+            missingTypes: [],
+            missingParents,
+            missingLocations: [],
+            missingTagTypes: [],
+            missingVendors: [],
+            attributeCols: unmapped,
+            mappedRows: mapped,
+            unmapped,
+          });
+          endBusy();
+          return;
+        }
+        applyPreviewRows(combined, unmapped);
+        endBusy();
+        return;
+      }
+      beginBusy('Checking import…');
       const res = await api.post('/import/assets/check', { rows: mapped });
       const { missingTypes, missingLocations, missingTagTypes, missingVendors } = res.data;
       const needsFix =
@@ -583,6 +659,7 @@ function ImportWizard({ title, fields, endpoint }) {
       if (needsFix) {
         setSmartFixDialog({
           missingTypes,
+          missingParents: [],
           missingLocations,
           missingTagTypes: missingTagTypes || [],
           missingVendors: missingVendors || [],
@@ -590,19 +667,34 @@ function ImportWizard({ title, fields, endpoint }) {
           mappedRows: mapped,
           unmapped,
         });
-        setLoading(false);
+        endBusy();
         return;
       }
       await runPreview(mapped, unmapped);
     } catch (e) { toastApiFailure(e, 'Import · Check'); }
-    setLoading(false);
+    endBusy();
   };
 
   const handleSmartFix = async () => {
     const { mappedRows, unmapped } = smartFixDialog;
     setSmartFixDialog(null);
-    setLoading(true);
+    beginBusy('Applying Smart Fix…');
     try {
+      if (endpoint === 'asset-types') {
+        const fixRes = await api.post('/import/asset-types/smartfix', { rows: mappedRows });
+        const created = fixRes.data || {};
+        if (created.createdParents?.length) {
+          showToast(`Created ${created.createdParents.length} parent asset type(s)`, 'success');
+        }
+        const rows = Array.isArray(created.rows) ? created.rows : [];
+        if (rows.length) {
+          applyPreviewRows(rows, unmapped);
+        } else {
+          await runPreview(mappedRows, unmapped);
+        }
+        endBusy();
+        return;
+      }
       const fixRes = await api.post('/import/assets/smartfix', { rows: mappedRows });
       const created = fixRes.data || {};
       const checkRes = await api.post('/import/assets/check', { rows: mappedRows });
@@ -617,7 +709,7 @@ function ImportWizard({ title, fields, endpoint }) {
           { response: { data: { message: `Could not create: ${stillMissing.join(', ')}` } } },
           'Import · Smart fix'
         );
-        setLoading(false);
+        endBusy();
         return;
       }
       const parts = [];
@@ -628,19 +720,19 @@ function ImportWizard({ title, fields, endpoint }) {
       if (parts.length) showToast(`Created ${parts.join(', ')}`, 'success');
       await runPreview(mappedRows, unmapped);
     } catch (e) { toastApiFailure(e, 'Import · Smart fix'); }
-    setLoading(false);
+    endBusy();
   };
 
   const handleIgnore = async () => {
     const { mappedRows, unmapped } = smartFixDialog;
     setSmartFixDialog(null);
-    setLoading(true);
+    beginBusy('Building preview…');
     try {
       await runPreview(mappedRows, unmapped);
     } catch (e) {
       toastApiFailure(e, 'Import · Preview');
     }
-    setLoading(false);
+    endBusy();
   };
 
   const importableCount = preview.filter(isImportPreviewImportableRow).length;
@@ -652,7 +744,7 @@ function ImportWizard({ title, fields, endpoint }) {
       showToast('Cannot import: every row has errors. Fix the spreadsheet and run Preview again.', 'error');
       return;
     }
-    setLoading(true);
+    beginBusy('Importing…');
     const batches = [];
     for (let i = 0; i < toImport.length; i += IMPORT_BATCH_SIZE) {
       batches.push(toImport.slice(i, i + IMPORT_BATCH_SIZE));
@@ -660,9 +752,11 @@ function ImportWizard({ title, fields, endpoint }) {
     const merged = { inserted: 0, updated: 0, errors: 0, skipped: 0 };
     try {
       for (let i = 0; i < batches.length; i++) {
-        if (batches.length > 1) {
-          setImportProgress(`Importing batch ${i + 1} of ${batches.length}…`);
-        }
+        setImportProgress(
+          batches.length > 1
+            ? `Importing batch ${i + 1} of ${batches.length}…`
+            : `Importing ${toImport.length} row${toImport.length === 1 ? '' : 's'}…`
+        );
         const res = await api.post(`/import/${endpoint}/execute`, { rows: batches[i] });
         const data = res.data || {};
         merged.inserted += data.inserted || 0;
@@ -672,18 +766,36 @@ function ImportWizard({ title, fields, endpoint }) {
       }
       setResult(merged);
       setStep(4);
-    } catch (e) { toastApiFailure(e, 'Import · Execute'); }
-    setImportProgress(null);
-    setLoading(false);
+    } catch (e) {
+      const partial = merged.inserted + merged.updated + merged.errors + merged.skipped;
+      if (partial > 0) {
+        setResult(merged);
+        setStep(4);
+        showToast(
+          `Import stopped early after partial success (${merged.inserted} inserted, ${merged.updated} updated). ${e.response?.data?.message || e.message || 'See details.'}`,
+          'error'
+        );
+      } else {
+        toastApiFailure(e, 'Import · Execute');
+      }
+    }
+    endBusy();
   };
 
   const previewColumns = fields.filter(f => mapping[f.key]).map(f => f.key);
 
   return (
     <div className="import-wizard">
+      {loading && (
+        <div className="import-loading-overlay" role="status" aria-live="polite">
+          <div className="import-loading-spinner" aria-hidden="true" />
+          <div className="import-loading-text">{importProgress || 'Working…'}</div>
+        </div>
+      )}
       {smartFixDialog && (
         <SmartFixDialog
           missingTypes={smartFixDialog.missingTypes}
+          missingParents={smartFixDialog.missingParents}
           missingLocations={smartFixDialog.missingLocations}
           missingTagTypes={smartFixDialog.missingTagTypes}
           missingVendors={smartFixDialog.missingVendors}
@@ -733,9 +845,9 @@ function ImportWizard({ title, fields, endpoint }) {
               onMappingChange={setMapping} onAttrMappingChange={setAttrMapping} onAttrTypeChange={setAttrTypes}
             />
             <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-              <button className="btn btn-secondary" onClick={reset}>Back</button>
+              <button className="btn btn-secondary" onClick={reset} disabled={loading}>Back</button>
               <button className="btn btn-primary" onClick={handlePreviewClick} disabled={loading}>
-                {loading ? 'Checking...' : 'Preview →'}
+                {loading ? (importProgress || 'Working…') : 'Preview →'}
               </button>
             </div>
           </div>
@@ -757,7 +869,7 @@ function ImportWizard({ title, fields, endpoint }) {
                 <p className="import-preview-progress">{importProgress}</p>
               )}
               <div className="import-preview-actions">
-                <button type="button" className="btn btn-secondary" onClick={() => setStep(2)}>Back</button>
+                <button type="button" className="btn btn-secondary" onClick={() => setStep(2)} disabled={loading}>Back</button>
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -765,9 +877,9 @@ function ImportWizard({ title, fields, endpoint }) {
                   disabled={loading || !canImport}
                   title={!canImport && preview.length > 0 ? 'No valid rows to import' : undefined}
                 >
-                  {loading ? (importProgress || 'Importing...') : 'Import'}
+                  {loading ? (importProgress || 'Importing…') : 'Import'}
                 </button>
-                <button type="button" className="btn btn-secondary" onClick={reset}>Cancel</button>
+                <button type="button" className="btn btn-secondary" onClick={reset} disabled={loading}>Cancel</button>
               </div>
             </div>
           </div>

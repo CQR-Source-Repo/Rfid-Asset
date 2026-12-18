@@ -433,10 +433,10 @@ const doc = new Document({
         ['Red', 'Error — will be skipped (see Notes column for reason)'],
       ]),
       spacer(),
-      bold('Smart Fix (Assets only):'),
-      para('If asset types or locations in the file do not exist in the system, a dialog appears showing missing items.'),
+      bold('Smart Fix:'),
+      para('If referenced masters in the file do not exist in the system, a dialog appears showing missing items. For Assets this covers asset types, locations, tag types, and vendors. For Asset Types it covers missing parent asset types.'),
       makeTable(['Button', 'Action'], [
-        ['Smart Fix', 'Automatically creates the missing asset types and locations, then proceeds to preview'],
+        ['Smart Fix', 'Automatically creates the missing masters, then proceeds to preview'],
         ['Ignore', 'Skips creation — affected rows will show as errors in preview'],
         ['Abort', 'Cancels and returns to the mapping step'],
       ]),

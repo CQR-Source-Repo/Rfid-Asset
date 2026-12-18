@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { loginRequest } from '../api';
+import { formatAxiosErrorMessage, isNetworkError } from '../apiErrorHandling';
 import { useAuth } from '../AuthContext';
 import { useBranding } from '../BrandingContext';
 import AppBrand from '../components/AppBrand';
@@ -216,7 +217,8 @@ const CSS = `
     background: #FEF2F2; border: 1px solid #FECACA;
     color: #B91C1C; border-radius: 8px;
     padding: 9px 13px; font-size: 13px;
-    margin-bottom: 16px; display: flex; align-items: center; gap: 7px;
+    margin-bottom: 16px; display: flex; align-items: flex-start; gap: 7px;
+    line-height: 1.45;
   }
 
   /* Button — subtle scale + shadow on hover */
@@ -253,6 +255,13 @@ const CSS = `
   }
 `;
 
+function formatLockClock(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
 export default function Login() {
   const { login }      = useAuth();
   const { branding }   = useBranding();
@@ -263,12 +272,33 @@ export default function Login() {
   const [error, setError]     = useState('');
   const [loading, setLoading] = useState(false);
   const [showPw, setShowPw]   = useState(false);
+  const [lockSeconds, setLockSeconds] = useState(0);
+  const [remainingAttempts, setRemainingAttempts] = useState(null);
+  const [sessionConflict, setSessionConflict] = useState(null);
   const usernameRef = useRef(null);
   const passwordRef = useRef(null);
+  const locked = lockSeconds > 0;
 
   useEffect(() => {
     usernameRef.current?.focus();
   }, []);
+
+  useEffect(() => {
+    if (lockSeconds <= 0) return undefined;
+    const id = setTimeout(() => {
+      setLockSeconds((prev) => {
+        if (prev <= 1) {
+          setRemainingAttempts(null);
+          setError('');
+          return 0;
+        }
+        const next = prev - 1;
+        setError(`Too many failed attempts. Please try again in ${formatLockClock(next)}.`);
+        return next;
+      });
+    }, 1000);
+    return () => clearTimeout(id);
+  }, [lockSeconds]);
 
   useEffect(() => {
     try {
@@ -283,28 +313,83 @@ export default function Login() {
     }
   }, [showToast]);
 
+  const completeLogin = async (forceLogin = false) => {
+    setError('');
+    setLoading(true);
+    try {
+      const res = await loginRequest({ ...form, forceLogin: !!forceLogin });
+      const { user, accessToken, refreshToken } = res.data;
+      if (!accessToken || !refreshToken) {
+        throw new Error('Login response missing tokens');
+      }
+      setSessionConflict(null);
+      setLockSeconds(0);
+      setRemainingAttempts(null);
+      login(user, accessToken, refreshToken);
+      navigate('/', { replace: true });
+      showToast(
+        forceLogin
+          ? `Welcome, ${user.username}! Other sessions were signed out.`
+          : `Welcome, ${user.username}!`,
+        'success'
+      );
+    } catch (err) {
+      const data = err.response?.data || {};
+      const isSessionConflict =
+        !forceLogin &&
+        err.response?.status === 409 &&
+        (data.code === 'SESSION_EXISTS' ||
+          /already logged in on another/i.test(String(data.message || '')));
+      if (isSessionConflict) {
+        setSessionConflict({
+          message:
+            data.message ||
+            'This user is already logged in on another PC/device. If you continue, that session will be signed out.',
+          username: form.username.trim(),
+        });
+        setError('');
+        return;
+      }
+      // Wrong password / lockout during force-login — drop the conflict banner so errors show.
+      if (err.response?.status === 401 || err.response?.status === 429) {
+        setSessionConflict(null);
+      }
+      const msg = isNetworkError(err)
+        ? formatAxiosErrorMessage(err)
+        : (data.message || formatAxiosErrorMessage(err) || 'Login failed');
+      if (!isNetworkError(err)) {
+        if (data.locked && data.retryAfterSeconds != null) {
+          setLockSeconds(Math.max(1, Number(data.retryAfterSeconds) || 60));
+          setRemainingAttempts(0);
+        } else if (typeof data.remainingAttempts === 'number') {
+          setRemainingAttempts(data.remainingAttempts);
+        }
+      }
+      setError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleSubmit = (e) => {
     e.preventDefault();
-    runOnce(async () => {
-      setError('');
-      setLoading(true);
-      try {
-        const res = await loginRequest(form);
-        const { user, accessToken, refreshToken } = res.data;
-        if (!accessToken || !refreshToken) {
-          throw new Error('Login response missing tokens');
-        }
-        login(user, accessToken, refreshToken);
-        navigate('/', { replace: true });
-        showToast(`Welcome, ${user.username}!`, 'success');
-      } catch (err) {
-        const msg = err.response?.data?.message || 'Login failed';
-        setError(msg);
-        showToast(msg, 'error');
-      } finally {
-        setLoading(false);
-      }
-    });
+    if (locked) return;
+    // Only force when conflict is for the same username still in the form.
+    const force =
+      !!sessionConflict
+      && sessionConflict.username === form.username.trim();
+    runOnce(() => completeLogin(force));
+  };
+
+  const cancelSessionConflict = () => {
+    setSessionConflict(null);
+    setError('');
+  };
+
+  const onCredentialsChange = (patch) => {
+    setForm((prev) => ({ ...prev, ...patch }));
+    if (sessionConflict) setSessionConflict(null);
   };
 
   return (
@@ -365,7 +450,7 @@ export default function Login() {
                   id="login-username"
                   className="lp-input"
                   value={form.username}
-                  onChange={e => setForm({ ...form, username: e.target.value })}
+                  onChange={(e) => onCredentialsChange({ username: e.target.value })}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
@@ -387,7 +472,7 @@ export default function Login() {
                     className="lp-input"
                     type={showPw ? 'text' : 'password'}
                     value={form.password}
-                    onChange={e => setForm({ ...form, password: e.target.value })}
+                    onChange={(e) => onCredentialsChange({ password: e.target.value })}
                     placeholder="Enter your password"
                     autoComplete="current-password"
                   />
@@ -414,9 +499,60 @@ export default function Login() {
                 </div>
               )}
 
-          <button type="submit" disabled={loading} className="lp-btn" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
-            {loading ? <><span className="lp-spinner" /> Signing in…</> : 'Sign In'}
+              {sessionConflict && !error && (
+                <div
+                  className="lp-error"
+                  style={{ background: '#EFF6FF', borderColor: '#93C5FD', color: '#1E3A8A' }}
+                  role="status"
+                >
+                  <span>ℹ</span>
+                  <div>
+                    <div style={{ fontWeight: 600, marginBottom: 4 }}>Already signed in on another PC/device</div>
+                    <div style={{ fontWeight: 400 }}>
+                      Click <strong>Sign in &amp; continue</strong> to open the app here.
+                      The other session will be signed out automatically.
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {!error && !sessionConflict && remainingAttempts != null && remainingAttempts > 0 && (
+                <div className="lp-error" style={{ background: '#FFFBEB', borderColor: '#FDE68A', color: '#92400E' }}>
+                  <span>⚠</span> {remainingAttempts} {remainingAttempts === 1 ? 'try' : 'tries'} remaining
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading || locked}
+                className="lp-btn"
+                style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
+              >
+                {loading
+                  ? <><span className="lp-spinner" /> Signing in…</>
+                  : locked
+                    ? `Locked — ${formatLockClock(lockSeconds)}`
+                    : sessionConflict && sessionConflict.username === form.username.trim()
+                      ? 'Sign in & continue'
+                      : 'Sign In'}
               </button>
+
+              {sessionConflict && sessionConflict.username === form.username.trim() && (
+                <button
+                  type="button"
+                  className="lp-btn"
+                  disabled={loading}
+                  onClick={cancelSessionConflict}
+                  style={{
+                    marginTop: 10,
+                    background: '#F1F5F9',
+                    color: '#334155',
+                    boxShadow: 'none',
+                  }}
+                >
+                  Cancel
+                </button>
+              )}
 
             </form>
 

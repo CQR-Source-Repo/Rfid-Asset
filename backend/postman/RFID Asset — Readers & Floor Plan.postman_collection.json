@@ -977,44 +977,38 @@
       ]
     },
     {
-      "name": "Service",
-      "description": "All responses use the envelope { status, message, data }. Errors: { status: false, message, data: null }; validation errors return data: { field }.\n\nMiddleware service state (browser mode only). Stored in service_state; no OS process is started or stopped.\n\nNOT_CREATED --create--> STOPPED --start--> RUNNING --stop--> STOPPED; delete from STOPPED/RUNNING → NOT_CREATED. Invalid transitions → 409.\n\nService object: { status, label, updatedAt }.",
+      "name": "Services",
+      "description": "All responses use the envelope { status, message, data }. Errors: { status: false, message, data: null }; validation errors return data: { field }.\n\nMulti-service map (ids 1–8). The web app saves reader assignments with PUT. RfidMiddleware.exe polls GET and calls start/stop. No OS process is started from this API.\n\nService object: { id, name, readers[], status, label, updatedAt }. status: NOT_CREATED | STOPPED | RUNNING.",
       "item": [
         {
-          "name": "Get service",
+          "name": "List services",
           "request": {
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/api/service",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "api",
-                "service"
-              ]
+              "raw": "{{baseUrl}}/api/services",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "services"]
             },
-            "description": "→ data: { status, label, updatedAt }"
+            "description": "→ data.services[]. Empty array when none saved."
           },
           "response": []
         },
         {
-          "name": "Create service",
+          "name": "Save service assignment",
           "request": {
-            "method": "POST",
-            "header": [],
-            "url": {
-              "raw": "{{baseUrl}}/api/service",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "api",
-                "service"
-              ]
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"services\": [\n    { \"id\": 1, \"readers\": [\"Dock-01\", \"Gate-02\"] },\n    { \"id\": 2, \"readers\": [\"Cold-Room\"] }\n  ]\n}"
             },
-            "description": "NOT_CREATED → STOPPED. Otherwise 409 \"Delete the current service before creating another.\""
+            "url": {
+              "raw": "{{baseUrl}}/api/services",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "services"]
+            },
+            "description": "Replace the map. Ids must run 1..N with no gaps (max 8). Existing ids keep status; new ids start as NOT_CREATED. Duplicate reader → 409."
           },
           "response": []
         },
@@ -1024,17 +1018,11 @@
             "method": "POST",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/api/service/start",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "api",
-                "service",
-                "start"
-              ]
+              "raw": "{{baseUrl}}/api/services/{{serviceId}}/start",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "services", "{{serviceId}}", "start"]
             },
-            "description": "STOPPED → RUNNING. Otherwise 409."
+            "description": "Set RUNNING. 409 if id unknown or has no readers. Already RUNNING → 200."
           },
           "response": []
         },
@@ -1044,17 +1032,11 @@
             "method": "POST",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/api/service/stop",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "api",
-                "service",
-                "stop"
-              ]
+              "raw": "{{baseUrl}}/api/services/{{serviceId}}/stop",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "services", "{{serviceId}}", "stop"]
             },
-            "description": "RUNNING → STOPPED. Otherwise 409 \"The service is not running.\""
+            "description": "Set STOPPED; keep the row. 404 if id unknown."
           },
           "response": []
         },
@@ -1064,16 +1046,11 @@
             "method": "DELETE",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/api/service",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "api",
-                "service"
-              ]
+              "raw": "{{baseUrl}}/api/services/{{serviceId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "services", "{{serviceId}}"]
             },
-            "description": "STOPPED / RUNNING → NOT_CREATED. Otherwise 409 \"The service has not been created.\""
+            "description": "Remove the service row and its reader mappings. Tag history is kept. 404 if id unknown."
           },
           "response": []
         }
@@ -1132,6 +1109,10 @@
     {
       "key": "floorPlanId",
       "value": "floor-1"
+    },
+    {
+      "key": "serviceId",
+      "value": "1"
     }
   ]
 }

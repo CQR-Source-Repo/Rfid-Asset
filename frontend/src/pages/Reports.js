@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   PieChart, Pie, Cell, Tooltip, Legend,
   LineChart, Line, XAxis, YAxis, ResponsiveContainer,
@@ -7,6 +8,13 @@ import {
 import api from '../api';
 import { toastApiFailure } from '../apiErrorHandling';
 import { exportExcel, exportPDF, exportExcelSections, exportPDFSections } from '../export';
+import {
+  formatDateTime as formatExportDate,
+  defaultReportFromLocal,
+  defaultReportToLocal,
+  fromDateTimeLocalValue,
+  toDateTimeLocalValue,
+} from '../utils/dateFormat';
 import { T, PALETTE, ExportBtn, ReportCard, ChartTooltip, StatPill, Empty } from './reports/ui';
 import OverallReports from './reports/OverallReports';
 
@@ -44,19 +52,6 @@ const INVENTORY_MISSING_EXPORT_COLUMNS = [
   { header: 'Movements in Period', key: 'movement_count' },
   { header: 'Last Movement', key: 'last_movement_at' },
 ];
-
-function formatExportDate(value) {
-  if (value == null || value === '') return '—';
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleString('en-GB', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
 
 function formatAssetRowsForExport(assets) {
   if (!Array.isArray(assets)) return [];
@@ -137,12 +132,8 @@ function exportInventoryMissingPDF(body, title, filename) {
 
 /* ─── Dashboard Reports ──────────────────────────────────────── */
 function DashboardReports() {
-  const [fromDate, setFromDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 30);
-    return d.toISOString().split('T')[0];
-  });
-  const [toDate, setToDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [fromDate, setFromDate] = useState(defaultReportFromLocal);
+  const [toDate, setToDate] = useState(defaultReportToLocal);
 
   const [inventoryMissing, setInventoryMissing] = useState(null);
   const [assetsByType, setAssetsByType] = useState([]);
@@ -154,7 +145,16 @@ function DashboardReports() {
   const [exportAssetsMissingByLocation, setExportAssetsMissingByLocation] = useState([]);
 
   const load = () => {
-    const params = { from: fromDate, to: toDate };
+    const fromVal = fromDateTimeLocalValue(fromDate);
+    const toVal = fromDateTimeLocalValue(toDate, { endOfDayIfDateOnly: true });
+    if (fromVal && toVal && fromVal > toVal) {
+      toastApiFailure(
+        { response: { data: { message: 'From date must be on or before To date' } } },
+        'Reports'
+      );
+      return;
+    }
+    const params = { from: fromVal, to: toVal };
     api.get('/reports/inventory-missing', { params }).then(r => setInventoryMissing(r.data))
       .catch((e) => toastApiFailure(e, 'Reports · Inventory'));
     api.get('/reports/assets-by-type', { params }).then((r) => {
@@ -188,7 +188,7 @@ function DashboardReports() {
   const missingH = Math.max(180, missingByLoc.length * 40);
 
   const axisStyle = { fontSize: 11, fill: T.muted, fontFamily: 'inherit' };
-  const rangeLabel = `${fromDate} → ${toDate}`;
+  const rangeLabel = `${fromDateTimeLocalValue(fromDate) || fromDate} → ${fromDateTimeLocalValue(toDate, { endOfDayIfDateOnly: true }) || toDate}`;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -198,7 +198,7 @@ function DashboardReports() {
         padding: '14px 20px',
         display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
       }}>
-        <span style={{ fontSize: 12.5, fontWeight: 600, color: T.sub }}>Date Range</span>
+        <span style={{ fontSize: 12.5, fontWeight: 600, color: T.sub }}>Date & time range</span>
         {[
           { label: 'From', val: fromDate, set: setFromDate },
           { label: 'To', val: toDate, set: setToDate },
@@ -206,8 +206,9 @@ function DashboardReports() {
           <div key={label} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <span style={{ fontSize: 12, color: T.muted }}>{label}</span>
             <input
-              type="date"
-              value={val}
+              type="datetime-local"
+              step="1"
+              value={toDateTimeLocalValue(val) || val}
               onChange={e => set(e.target.value)}
               style={{
                 padding: '5px 10px', border: `1px solid ${T.border}`,
@@ -426,14 +427,22 @@ function DashboardReports() {
 /* ─── Tagging Progress ───────────────────────────────────────── */
 function TaggingReports() {
   const [data, setData] = useState([]);
-  const [fromDate, setFromDate] = useState(() => {
-    const d = new Date(); d.setDate(d.getDate() - 30);
-    return d.toISOString().split('T')[0];
-  });
-  const [toDate, setToDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [fromDate, setFromDate] = useState(defaultReportFromLocal);
+  const [toDate, setToDate] = useState(defaultReportToLocal);
 
   const load = () => {
-    api.get('/reports/tagging-progress', { params: { from: fromDate, to: toDate } })
+    const fromVal = fromDateTimeLocalValue(fromDate);
+    const toVal = fromDateTimeLocalValue(toDate, { endOfDayIfDateOnly: true });
+    if (fromVal && toVal && fromVal > toVal) {
+      toastApiFailure(
+        { response: { data: { message: 'From date must be on or before To date' } } },
+        'Reports'
+      );
+      return;
+    }
+    api.get('/reports/tagging-progress', {
+      params: { from: fromVal, to: toVal },
+    })
       .then(r => setData(reportListPayload(r.data)))
       .catch((e) => toastApiFailure(e, 'Reports · Tagging'));
   };
@@ -441,6 +450,7 @@ function TaggingReports() {
 
   const axisStyle = { fontSize: 11, fill: T.muted, fontFamily: 'inherit' };
   const gridStyle = { stroke: T.border, strokeDasharray: '4 4' };
+  const rangeLabel = `${fromDateTimeLocalValue(fromDate) || fromDate} → ${fromDateTimeLocalValue(toDate, { endOfDayIfDateOnly: true }) || toDate}`;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -452,14 +462,14 @@ function TaggingReports() {
         padding: '14px 20px',
         display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
       }}>
-        <span style={{ fontSize: 12.5, fontWeight: 600, color: T.sub }}>Date Range</span>
+        <span style={{ fontSize: 12.5, fontWeight: 600, color: T.sub }}>Date & time range</span>
         {[
           { label: 'From', val: fromDate, set: setFromDate },
           { label: 'To',   val: toDate,   set: setToDate   },
         ].map(({ label, val, set }) => (
           <div key={label} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <span style={{ fontSize: 12, color: T.muted }}>{label}</span>
-            <input type="date" value={val} onChange={e => set(e.target.value)}
+            <input type="datetime-local" step="1" value={toDateTimeLocalValue(val) || val} onChange={e => set(e.target.value)}
               style={{
                 padding: '5px 10px', border: `1px solid ${T.border}`,
                 borderRadius: 7, fontSize: 12.5, color: T.text,
@@ -480,7 +490,7 @@ function TaggingReports() {
           )} />
           <ExportBtn type="pdf" onClick={() => exportPDF(
             [{ header: 'Date', key: 'date' }, { header: 'Daily', key: 'count' }, { header: 'Cumulative', key: 'cumulative' }],
-            data, `Tagging Progress (${fromDate} → ${toDate})`, 'tagging-progress'
+            data, `Tagging Progress (${rangeLabel})`, 'tagging-progress'
           )} />
         </div>
       </div>
@@ -591,9 +601,24 @@ function TabBtn({ active, onClick, children }) {
   );
 }
 
+const REPORT_TABS = new Set(['dashboard', 'tagging', 'overall']);
+
 /* ─── Main Reports Page ──────────────────────────────────────── */
 export default function Reports() {
-  const [tab, setTab] = useState('dashboard');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tabParam = String(searchParams.get('tab') || 'dashboard').toLowerCase();
+  const tab = REPORT_TABS.has(tabParam) ? tabParam : 'dashboard';
+
+  const setTab = (next) => {
+    const params = new URLSearchParams(searchParams);
+    params.set('tab', next);
+    if (next !== 'overall') {
+      params.delete('from');
+      params.delete('preset');
+      params.delete('location_id');
+    }
+    setSearchParams(params, { replace: true });
+  };
 
   return (
     <div style={{ background: T.bg, minHeight: '100%', padding: '24px 28px' }}>

@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import api from '../../api';
 import { toastApiFailure } from '../../apiErrorHandling';
 import { exportExcel, exportPDF } from '../../export';
 import { T, ExportBtn, StatPill, Empty, Heading, Sub } from './ui';
+import {
+  formatDateTime,
+  fromDateTimeLocalValue,
+  toDateTimeLocalValue,
+} from '../../utils/dateFormat';
 
 const STORAGE_KEY = 'overallReports.state.v1';
 const MAX_ATTR_COLUMNS = 8;
@@ -17,9 +23,12 @@ const DATE_FIELDS = [
 const PRESETS = [
   { value: 'missing', label: 'Missing' },
   { value: 'not_seen_30', label: 'Not seen in 30 days' },
+  { value: 'tagged', label: 'Tagged (has RFID)' },
   { value: 'untagged', label: 'Untagged (no RFID)' },
   { value: 'this_month', label: 'Added this month' },
 ];
+
+const VALID_PRESETS = new Set(PRESETS.map((p) => p.value));
 
 const INVENTORY_STATUSES = [
   { value: 'in_inventory', label: 'In Inventory' },
@@ -120,15 +129,6 @@ function loadSavedState() {
   }
 }
 
-function formatDateTime(value) {
-  if (value == null || value === '') return '—';
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleString('en-GB', {
-    day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
-  });
-}
-
 function statusLabel(value) {
   return INVENTORY_STATUSES.find((s) => s.value === value)?.label || value || '—';
 }
@@ -159,11 +159,26 @@ function toDisplayRow(row, index) {
 function toRequestBody(filters) {
   return {
     ...filters,
+    from: fromDateTimeLocalValue(filters.from),
+    to: fromDateTimeLocalValue(filters.to, { endOfDayIfDateOnly: true }),
     search: filters.search.trim(),
     attr_filters: filters.attr_filters
       .filter((c) => c.name && c.op)
       .map(({ name, attr_type, op, value, value2, values }) => ({ name, attr_type, op, value, value2, values })),
   };
+}
+
+/** Build filters from dashboard deep-link query (?from=dashboard&preset=&location_id=). */
+function filtersFromSearchParams(params) {
+  const fromDashboard = params.get('from') === 'dashboard';
+  const preset = String(params.get('preset') || '').trim().toLowerCase();
+  const locationId = String(params.get('location_id') || '').trim();
+  if (!fromDashboard && !VALID_PRESETS.has(preset) && !locationId) return null;
+  return normalizeFilters({
+    ...DEFAULT_FILTERS,
+    presets: VALID_PRESETS.has(preset) ? [preset] : [],
+    location_id: locationId ? [locationId] : [],
+  });
 }
 
 function countActiveFilters(f) {
@@ -190,13 +205,23 @@ function OverallFilterBar({ filters, onChange, onApply, onReset }) {
       </div>
       <div>
         <div style={labelStyle}>From</div>
-        <input type="date" value={filters.from} max={filters.to || undefined}
-          onChange={(e) => onChange({ from: e.target.value })} style={inputStyle} />
+        <input
+          type="datetime-local"
+          step="1"
+          value={toDateTimeLocalValue(filters.from) || filters.from}
+          onChange={(e) => onChange({ from: e.target.value })}
+          style={inputStyle}
+        />
       </div>
       <div>
         <div style={labelStyle}>To</div>
-        <input type="date" value={filters.to} min={filters.from || undefined}
-          onChange={(e) => onChange({ to: e.target.value })} style={inputStyle} />
+        <input
+          type="datetime-local"
+          step="1"
+          value={toDateTimeLocalValue(filters.to) || filters.to}
+          onChange={(e) => onChange({ to: e.target.value })}
+          style={inputStyle}
+        />
       </div>
       <div style={{ flex: '1 1 240px' }}>
         <div style={labelStyle}>Asset ID search</div>
@@ -660,9 +685,13 @@ function OverallResultsTable({
 
 /* ─── Custom Reports tab ─────────────────────────────────────── */
 export default function OverallReports() {
+  const [searchParams] = useSearchParams();
   const saved = useRef(loadSavedState()).current;
-  const [filters, setFilters] = useState(saved?.filters || DEFAULT_FILTERS);
-  const [applied, setApplied] = useState(saved?.filters || DEFAULT_FILTERS);
+  const deepLinkFilters = useMemo(() => filtersFromSearchParams(searchParams), [searchParams]);
+  const initialFilters = deepLinkFilters || saved?.filters || DEFAULT_FILTERS;
+
+  const [filters, setFilters] = useState(initialFilters);
+  const [applied, setApplied] = useState(initialFilters);
   const [attrColumns, setAttrColumns] = useState(saved?.attrColumns || []);
   const [pageSize, setPageSize] = useState(saved?.pageSize || PAGE_SIZES[0]);
   const [page, setPage] = useState(1);
@@ -678,6 +707,18 @@ export default function OverallReports() {
   const [exporting, setExporting] = useState(false);
   const [notice, setNotice] = useState('');
   const requestSeq = useRef(0);
+  const deepLinkKey = useRef('');
+
+  // Apply dashboard deep-link whenever from/preset/location_id query changes.
+  useEffect(() => {
+    const key = `${searchParams.get('from') || ''}|${searchParams.get('preset') || ''}|${searchParams.get('location_id') || ''}`;
+    if (!deepLinkFilters) return;
+    if (deepLinkKey.current === key) return;
+    deepLinkKey.current = key;
+    setFilters(deepLinkFilters);
+    setApplied(deepLinkFilters);
+    setPage(1);
+  }, [deepLinkFilters, searchParams]);
 
   useEffect(() => {
     const load = (url, key, label) => api.get(url)
@@ -688,7 +729,17 @@ export default function OverallReports() {
     load('/tag-types', 'tagTypes', 'Tag types');
     load('/vendors', 'vendors', 'Vendors');
     api.get('/attribute-list')
-      .then((r) => setAttributes(Array.isArray(r.data) ? r.data : []))
+      .then((r) => {
+        const list = Array.isArray(r.data) ? r.data : [];
+        setAttributes(list);
+        const validNames = new Set(
+          list.map((a) => String(a?.name || '').trim()).filter(Boolean)
+        );
+        setAttrColumns((prev) => {
+          const next = (Array.isArray(prev) ? prev : []).filter((name) => validNames.has(String(name)));
+          return next.length === prev.length ? prev : next;
+        });
+      })
       .catch((e) => toastApiFailure(e, 'Attributes'));
   }, []);
 
@@ -733,6 +784,13 @@ export default function OverallReports() {
   const patchFilters = (patch) => setFilters((prev) => ({ ...prev, ...patch }));
 
   const apply = () => {
+    const fromVal = fromDateTimeLocalValue(filters.from);
+    const toVal = fromDateTimeLocalValue(filters.to, { endOfDayIfDateOnly: true });
+    if (fromVal && toVal && fromVal > toVal) {
+      setNotice('From date must be on or before To date');
+      return;
+    }
+    setNotice('');
     setApplied({ ...filters });
     setPage(1);
   };

@@ -1,7 +1,7 @@
 /**
- * Asset "last seen": the latest of its last movement and its last RFID read.
- * Fixed-reader reads at the asset's current location only update
- * assets.rfid_last_seen_at, so movements alone would miss them.
+ * Asset "last seen": only set by Android / fixed-reader RFID APIs
+ * (assets.rfid_last_seen_at). Creation and web location changes must not
+ * populate last seen — use assets.created_at for created time instead.
  */
 
 /** Last movement time for the asset row aliased `alias`. */
@@ -9,11 +9,9 @@ function lastMovedSql(alias = 'a') {
   return `(SELECT MAX(mh.moved_at) FROM movement_history mh WHERE mh.asset_id = ${alias}.id)`;
 }
 
-/** Last seen time for the asset row aliased `alias` (NULL when never moved or read). */
+/** Last seen time for the asset row aliased `alias` (NULL until an RFID read). */
 function lastSeenSql(alias = 'a') {
-  const moved = lastMovedSql(alias);
-  const read = `${alias}.rfid_last_seen_at`;
-  return `COALESCE(GREATEST(${moved}, ${read}), ${moved}, ${read})`;
+  return `${alias}.rfid_last_seen_at`;
 }
 
 module.exports = { lastMovedSql, lastSeenSql };

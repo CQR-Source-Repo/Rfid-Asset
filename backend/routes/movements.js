@@ -12,10 +12,23 @@ const MOVEMENT_FROM = `FROM movement_history mh
   JOIN assets a ON mh.asset_id = a.id
   LEFT JOIN locations fl ON mh.from_location_id = fl.id
   LEFT JOIN locations tl ON mh.to_location_id = tl.id`;
-  
+
 const MOVEMENT_SELECT = `SELECT mh.*, a.name AS asset_name, a.rfid_tag,
   fl.name AS from_location, tl.name AS to_location,
   LEAD(mh.moved_at) OVER (PARTITION BY mh.asset_id ORDER BY mh.moved_at ASC, mh.id ASC) AS next_moved_at`;
+
+/** Hide Imported/Initial placement when an RFID tagged row exists for the same asset+second. */
+const SUPPRESS_PLACEMENT_WHEN_TAGGED = `(
+  mh.notes IS NULL
+  OR mh.notes NOT IN ('Imported', 'Initial placement')
+  OR NOT EXISTS (
+    SELECT 1 FROM movement_history mh_tag
+    WHERE mh_tag.asset_id = mh.asset_id
+      AND mh_tag.notes = 'RFID tagged'
+      AND mh_tag.moved_at = mh.moved_at
+  )
+)`;
+
 function combineWhere(clauses) {
   const parts = clauses.filter((c) => c && c.sql);
 
@@ -39,6 +52,8 @@ function buildMovementClauses(authz, { asset_id, search } = {}) {
       params: scope.params,
     });
   }
+
+  clauses.push({ sql: SUPPRESS_PLACEMENT_WHEN_TAGGED, params: [] });
 
   if (asset_id !== undefined && asset_id !== "") {
     clauses.push({ sql: "mh.asset_id = ?", params: [asset_id] });

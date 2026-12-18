@@ -4,6 +4,7 @@ import { useToast } from '../Toast';
 import { toastApiFailure } from '../apiErrorHandling';
 import CheckableMasterList from '../components/CheckableMasterList';
 import ConfirmModal from '../components/ConfirmModal';
+import { formatDateTime } from '../utils/dateFormat';
 
 export default function VendorsSettings() {
   const [items, setItems]     = useState([]);
@@ -51,6 +52,21 @@ export default function VendorsSettings() {
 
   const save = async () => {
     if (!form.name.trim()) { showToast('Name is required', 'warning'); return; }
+    const email = (form.email || '').trim();
+    const phone = (form.phone || '').trim();
+    const website = (form.website || '').trim();
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      showToast('Enter a valid email address', 'error');
+      return;
+    }
+    if (phone && !/^[+\d][\d\s().-]{5,24}$/.test(phone)) {
+      showToast('Enter a valid phone number', 'error');
+      return;
+    }
+    if (website && !/^(https?:\/\/)?([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(\/\S*)?$/.test(website)) {
+      showToast('Enter a valid website URL', 'error');
+      return;
+    }
     try {
       if (editing) { await updateVendor(editing, form); showToast('Vendor updated', 'success'); }
       else         { await createVendor(form);          showToast('Vendor added',   'success'); }
@@ -106,7 +122,7 @@ export default function VendorsSettings() {
               { label: 'Phone',        value: selected.phone || '—' },
               { label: 'Website',      value: selected.website || '—' },
               { label: 'Description',  value: selected.description || '—' },
-              { label: 'Created',      value: new Date(selected.created_at).toLocaleString() },
+              { label: 'Created',      value: formatDateTime(selected.created_at) },
             ].map(({ label, value }) => (
               <div key={label} style={{ display: 'flex', fontSize: 14, marginBottom: 12 }}>
                 <span style={{ minWidth: 160, fontWeight: 500, color: '#6b7280' }}>{label}</span>

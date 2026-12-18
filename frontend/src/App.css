@@ -78,7 +78,20 @@ body { font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; background: var(
   display: flex;
   align-items: center;
   gap: 14px;
+  text-align: left;
+  font: inherit;
+  width: 100%;
+  appearance: none;
+  -webkit-appearance: none;
+  background: #fff;
   transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+.stat-card.is-clickable {
+  cursor: pointer;
+}
+.stat-card.is-clickable:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
 }
 
 .stat-card:hover {
@@ -1602,8 +1615,53 @@ tr:hover td { background: #f8fafc; }
   background: linear-gradient(135deg, #DBEAFE, #BFDBFE) !important;
 }
 
+/* ── Header alerts bell ──────────────────────────────────────── */
+@keyframes alertBellShake {
+  0%, 72%, 100% { transform: rotate(0deg); }
+  76% { transform: rotate(-14deg); }
+  80% { transform: rotate(12deg); }
+  84% { transform: rotate(-10deg); }
+  88% { transform: rotate(8deg); }
+  92% { transform: rotate(-4deg); }
+  96% { transform: rotate(2deg); }
+}
+
+.alerts-bell-btn:hover {
+  background: rgba(37,99,235,0.08) !important;
+  border-color: #2563EB !important;
+  color: #2563EB !important;
+}
+
+.alert-bell-shake {
+  animation: alertBellShake 2.4s ease-in-out infinite;
+  transform-origin: top center;
+}
+
+.alerts-bell-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  border: 1.5px solid #fff;
+  box-sizing: border-box;
+}
+
+.alerts-dropdown-item:hover {
+  background: #f8fafc !important;
+}
+
 /* ── Import wizard (preview: table scrolls, actions stay visible) ── */
 .import-wizard {
+  position: relative;
   background: #fff;
   border-radius: 8px;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
@@ -1745,6 +1803,36 @@ tr:hover td { background: #f8fafc; }
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.import-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(1px);
+  border-radius: 8px;
+}
+.import-loading-spinner {
+  width: 36px;
+  height: 36px;
+  border: 3px solid #e2e8f0;
+  border-top-color: #7c8cf8;
+  border-radius: 50%;
+  animation: importSpin 0.75s linear infinite;
+}
+.import-loading-text {
+  font-size: 14px;
+  font-weight: 600;
+  color: #4a5568;
+}
+@keyframes importSpin {
+  to { transform: rotate(360deg); }
 }
 
 /* ── Master list with checkboxes (components/CheckableMasterList.js) ── */

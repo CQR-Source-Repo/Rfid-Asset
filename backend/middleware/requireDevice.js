@@ -24,11 +24,18 @@ async function requireDevice(req, res, next) {
     }
 
     const [devices] = await db.query(
-      'SELECT id, name, platform FROM handheld_devices WHERE id = ? AND is_active = 1 LIMIT 1',
+      'SELECT id, name, platform, license_issued_at FROM handheld_devices WHERE id = ? AND is_active = 1 LIMIT 1',
       [deviceId]
     );
     if (!devices.length) {
       return deny(res, 'DEVICE_NOT_REGISTERED', 'Device not registered');
+    }
+    if (!devices[0].license_issued_at) {
+      return deny(
+        res,
+        'DEVICE_NOT_LICENSED',
+        'This handheld device does not have a license. Ask a Super Administrator to issue one.'
+      );
     }
 
     const [attrs] = await db.query(
@@ -43,6 +50,8 @@ async function requireDevice(req, res, next) {
       id: devices[0].id,
       name: devices[0].name,
       platform: devices[0].platform,
+      licensed: true,
+      licenseIssuedAt: devices[0].license_issued_at,
       attributeNames: new Set(
         attrs.map((a) => String(a.name || '').trim().toLowerCase()).filter(Boolean)
       ),

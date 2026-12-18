@@ -6,6 +6,7 @@ import {
   setTokens,
   clearAuthSession,
 } from "./authToken";
+import { isNetworkError } from "./apiErrorHandling";
 
 /** API origin — used by axios and all upload image URLs. Local: set REACT_APP_API_BASE_URL=http://localhost:5004 in .env */
 export const API_BASE_URL = (
@@ -128,12 +129,22 @@ api.interceptors.response.use(
       return Promise.reject(error);
     }
 
+    // Force-login elsewhere: access JWT may still be valid, but the session is dead.
+    // Do not attempt refresh — clear auth so RequireAuth navigates to /login.
+    if (error.response?.data?.code === "SESSION_REVOKED") {
+      forceLogout(
+        error.response?.data?.message ||
+          "You were signed out because this account signed in on another PC/device.",
+      );
+      return Promise.reject(error);
+    }
+
     if (!shouldAttemptTokenRefresh(error)) {
       return Promise.reject(error);
     }
 
     if (original._retry) {
-      forceLogout();
+      forceLogout("Your session has expired. Please sign in again.");
       return Promise.reject(error);
     }
 
@@ -145,15 +156,27 @@ api.interceptors.response.use(
       original.headers.Authorization = `Bearer ${newAccessToken}`;
       return api(original);
     } catch (refreshErr) {
+      // Offline / unreachable — keep the session and let the caller show a network message.
+      if (isNetworkError(refreshErr) || isNetworkError(error)) {
+        return Promise.reject(refreshErr);
+      }
       if (isAccountRemovedError(refreshErr)) {
         forceLogout(
           refreshErr.response?.data?.message ||
             "Your account has been removed. Please sign in again.",
         );
+      } else if (refreshErr.response?.data?.code === "SESSION_REVOKED") {
+        forceLogout(
+          "You were signed out because this account signed in on another PC/device.",
+        );
       } else {
-        forceLogout();
+        forceLogout(
+          refreshErr.response?.data?.message ||
+            "Your session has expired. Please sign in again.",
+        );
       }
-      return Promise.reject(error);
+      // Reject refreshErr so callers/toasts see SESSION_REVOKED (and skip duplicate toasts).
+      return Promise.reject(refreshErr);
     }
   },
 );
@@ -163,10 +186,24 @@ export default api;
 export const loginRequest = (credentials) =>
   authClient.post("/auth/login", credentials);
 
+export const getAlerts = (params) => api.get("/alerts", { params });
+export const getAlertsUnreadCount = () => api.get("/alerts/unread-count");
+export const markAlertRead = (id) => api.put(`/alerts/${id}/read`);
+export const markAllAlertsRead = (params) =>
+  api.put("/alerts/mark-read", null, { params });
+
 export const getMe = () => api.get("/auth/me");
 
-export const logoutRequest = (refreshToken) =>
-  authClient.post("/auth/logout", { refreshToken });
+export const logoutRequest = (refreshToken) => {
+  const accessToken = getAccessToken();
+  return authClient.post(
+    "/auth/logout",
+    { refreshToken },
+    accessToken
+      ? { headers: { Authorization: `Bearer ${accessToken}` } }
+      : undefined,
+  );
+};
 
 export const getLocations = () => api.get("/locations");
 export const getLocationTree = () => api.get("/locations/tree");
@@ -433,3 +470,13 @@ export const updateSiteBranding = (fields, imageFile, opts) =>
       headers: { "Content-Type": "multipart/form-data" },
     },
   );
+
+/** Site license (asset limit, reader slots, expiry) */
+export const getSiteLicense = () => api.get("/site-license");
+export const updateSiteLicense = (data) => api.put("/site-license", data);
+export const issueHandheldLicense = (id) =>
+  api.post(`/handheld-devices/${id}/license`);
+export const revokeHandheldLicense = (id) =>
+  api.delete(`/handheld-devices/${id}/license`);
+export const issueReaderLicense = (id) => api.post(`/readers/${id}/license`);
+export const revokeReaderLicense = (id) => api.delete(`/readers/${id}/license`);

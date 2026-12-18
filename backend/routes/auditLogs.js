@@ -1,6 +1,10 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../db');
+const authorizeRoles = require('../middleware/authorizeRoles');
+
+// Audit log is admin / super_admin only (W-AUD-008)
+router.use(authorizeRoles('super_admin', 'admin'));
 
 // Get audit logs with optional filters + pagination
 router.get('/', async (req, res, next) => {
@@ -48,6 +52,7 @@ router.get('/', async (req, res, next) => {
         page: pageNum,
         limit: pageSize,
       },
+      scope: 'all',
     });
   } catch (err) {
     next(err);

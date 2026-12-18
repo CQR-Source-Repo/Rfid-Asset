@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { formatDateTime } from './utils/dateFormat';
 
 function cellValue(row, key) {
   const v = row[key];
@@ -80,13 +81,7 @@ export function exportExcelSections(sections, filename = 'export', options = {})
   if (reportTitle) {
     aoa.push([reportTitle]);
     aoa.push([
-      `Generated: ${new Date().toLocaleString('en-GB', {
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      })}`,
+      `Generated: ${formatDateTime(new Date())}`,
     ]);
     aoa.push([]);
   }
@@ -156,10 +151,7 @@ function drawPdfHeader(doc, title) {
   doc.setFontSize(10);
   doc.setFont('helvetica', 'normal');
   doc.text(pdfSafeText(title), 14, 17);
-  const now = new Date().toLocaleString('en-GB', {
-    day: '2-digit', month: 'short', year: 'numeric',
-    hour: '2-digit', minute: '2-digit',
-  });
+  const now = formatDateTime(new Date());
   doc.setFontSize(8);
   doc.text(`Generated: ${now}`, 297 - 14, 17, { align: 'right' });
 }

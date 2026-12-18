@@ -9,6 +9,7 @@ const {
   groupAttrFilters,
   buildAssetWhereClause,
   expandWithSubLocations,
+  expandWithSubAssetTypes,
   filterAttributesByPrivilege,
   filterEmbeddedAssetAttributes,
   getPrivilegedAttributeNameSet,
@@ -414,9 +415,12 @@ async function loadUserAuthz(userId) {
   const isSuperAdminUser = u.profile_type === 'super_admin';
 
   let locationIds = null;
+  let typeIds = null;
   if (!isSuperAdminUser) {
     const baseLoc = parsePriv(u.location_privileges);
     if (baseLoc) locationIds = await expandWithSubLocations(baseLoc.map(Number));
+    const baseTypes = parsePriv(u.asset_type_privileges);
+    if (baseTypes) typeIds = await expandWithSubAssetTypes(baseTypes.map(Number));
   }
 
   return {
@@ -425,7 +429,7 @@ async function loadUserAuthz(userId) {
     isSuperAdmin: isSuperAdminUser,
     locationIds,
     locationTypeIds: isSuperAdminUser ? null : parsePriv(u.location_type_privileges),
-    typeIds: isSuperAdminUser ? null : parsePriv(u.asset_type_privileges),
+    typeIds,
     attrFilters: isSuperAdminUser ? null : parseAssetPrivileges(u.asset_privileges),
     flags: {
       location_can_modify: Boolean(u.location_can_modify),

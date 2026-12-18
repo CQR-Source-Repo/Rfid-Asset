@@ -11,10 +11,17 @@ import {
   createReader,
   updateReader,
   deleteReader,
+  getSiteLicense,
+  issueHandheldLicense,
+  revokeHandheldLicense,
+  issueReaderLicense,
+  revokeReaderLicense,
 } from '../api';
 import { toastApiFailure } from '../apiErrorHandling';
 import ConfirmModal from '../components/ConfirmModal';
 import { useToast } from '../Toast';
+import { formatDateTime } from '../utils/dateFormat';
+import { useAuth } from '../AuthContext';
 
 function PageEmpty({ icon, title, hint }) {
   return (
@@ -71,10 +78,37 @@ function DetailRows({ rows }) {
 }
 
 function useIsAdmin() {
-  const currentUser = (() => {
-    try { return JSON.parse(sessionStorage.getItem('rfid_user') || 'null'); } catch { return null; }
-  })();
+  const { currentUser } = useAuth();
   return currentUser?.profile_type === 'super_admin' || currentUser?.profile_type === 'admin';
+}
+
+function useIsSuperAdmin() {
+  const { currentUser } = useAuth();
+  return currentUser?.profile_type === 'super_admin';
+}
+
+function LicenseBadge({ licensed }) {
+  return (
+    <span style={{
+      display: 'inline-block',
+      fontSize: 11,
+      fontWeight: 600,
+      padding: '2px 8px',
+      borderRadius: 999,
+      background: licensed ? '#dcfce7' : '#fee2e2',
+      color: licensed ? '#166534' : '#991b1b',
+    }}>
+      {licensed ? 'Licensed' : 'Unlicensed'}
+    </span>
+  );
+}
+
+function isHandheldLicensed(d) {
+  return Boolean(d?.license_issued_at);
+}
+
+function isReaderLicensed(r) {
+  return Boolean(r?.licensed || r?.licenseIssuedAt || r?.license_issued_at);
 }
 
 // ── Tab 1a: Handheld device CRUD ───────────────────────────────
@@ -87,13 +121,20 @@ function HandheldDeviceList() {
   const [errors, setErrors] = useState({});
   const [editing, setEditing] = useState(null);
   const [confirmDialog, setConfirmDialog] = useState(null);
+  const [licenseUsage, setLicenseUsage] = useState(null);
+  const [licenseBusy, setLicenseBusy] = useState(false);
   const { showToast } = useToast();
   const isAdmin = useIsAdmin();
+  const isSuperAdmin = useIsSuperAdmin();
 
   const load = async () => {
     try {
-      const { data } = await getHandheldDevices();
+      const [{ data }, lic] = await Promise.all([
+        getHandheldDevices(),
+        getSiteLicense().catch(() => ({ data: null })),
+      ]);
       setDevices(data);
+      setLicenseUsage(lic.data);
       if (selected) {
         const updated = data.find((d) => d.id === selected.id);
         setSelected(updated || null);
@@ -105,11 +146,38 @@ function HandheldDeviceList() {
 
   useEffect(() => { load(); }, []);
 
+  const handheldSlotsFull =
+    licenseUsage?.max_handheld != null
+    && (licenseUsage.handheld_licensed || 0) >= licenseUsage.max_handheld;
+
+  const toggleHandheldLicense = async (device) => {
+    if (!isSuperAdmin || !device) return;
+    setLicenseBusy(true);
+    try {
+      if (isHandheldLicensed(device)) {
+        await revokeHandheldLicense(device.id);
+        showToast('Handheld license revoked', 'success');
+      } else {
+        await issueHandheldLicense(device.id);
+        showToast('Handheld license issued', 'success');
+      }
+      await load();
+    } catch (e) {
+      toastApiFailure(e, 'Handheld license');
+    } finally {
+      setLicenseBusy(false);
+    }
+  };
+
   const query = search.trim().toLowerCase();
   const filtered = useMemo(() => {
     if (!query) return devices;
     return devices.filter((d) => {
-      const hay = [d.name, d.description, d.platform, d.is_active ? 'active' : 'inactive'].join(' ').toLowerCase();
+      const hay = [
+        d.name, d.description, d.platform,
+        d.is_active ? 'active' : 'inactive',
+        isHandheldLicensed(d) ? 'licensed' : 'unlicensed',
+      ].join(' ').toLowerCase();
       return hay.includes(query);
     });
   }, [devices, query]);
@@ -224,7 +292,10 @@ function HandheldDeviceList() {
                   borderBottom: '1px solid #f8fafc',
                 }}
               >
-                {d.name}
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
+                  <span>{d.name}</span>
+                  <LicenseBadge licensed={isHandheldLicensed(d)} />
+                </div>
                 <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400 }}>
                   {d.platform && `${d.platform} · `}
                   {d.mapped_attribute_count || 0} attribute{(d.mapped_attribute_count || 0) !== 1 ? 's' : ''} mapped
@@ -252,14 +323,32 @@ function HandheldDeviceList() {
                   { label: 'Description', value: selected.description || '—' },
                   { label: 'Platform', value: selected.platform || '—' },
                   { label: 'Status', value: selected.is_active ? 'Active' : 'Inactive' },
+                  { label: 'License', value: <LicenseBadge licensed={isHandheldLicensed(selected)} /> },
                   { label: 'Mapped Attributes', value: String(selected.mapped_attribute_count || 0) },
-                  { label: 'Created', value: selected.created_at ? new Date(selected.created_at).toLocaleString() : '—' },
+                  { label: 'Created', value: formatDateTime(selected.created_at) },
                 ]}
               />
-              {isAdmin && (
-                <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 24 }}>
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEdit(selected)}>Edit</button>
-                  <button type="button" className="btn btn-danger btn-sm" onClick={() => remove(selected.id)}>Delete</button>
+              {(isAdmin || isSuperAdmin) && (
+                <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 24, flexWrap: 'wrap' }}>
+                  {isSuperAdmin && (
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${isHandheldLicensed(selected) ? 'btn-secondary' : 'btn-primary'}`}
+                      disabled={licenseBusy || (!isHandheldLicensed(selected) && handheldSlotsFull)}
+                      title={!isHandheldLicensed(selected) && handheldSlotsFull ? 'Handheld license slots are full' : undefined}
+                      onClick={() => toggleHandheldLicense(selected)}
+                    >
+                      {licenseBusy
+                        ? 'Working…'
+                        : isHandheldLicensed(selected) ? 'Revoke license' : 'Issue license'}
+                    </button>
+                  )}
+                  {isAdmin && (
+                    <>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEdit(selected)}>Edit</button>
+                      <button type="button" className="btn btn-danger btn-sm" onClick={() => remove(selected.id)}>Delete</button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -405,14 +494,21 @@ function FixedReaderList() {
   const [editing, setEditing] = useState(null);
   const [saving, setSaving] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState(null);
+  const [licenseUsage, setLicenseUsage] = useState(null);
+  const [licenseBusy, setLicenseBusy] = useState(false);
   const { showToast } = useToast();
   const isAdmin = useIsAdmin();
+  const isSuperAdmin = useIsSuperAdmin();
 
   const load = async () => {
     try {
-      const { data: body } = await getReaders();
+      const [{ data: body }, lic] = await Promise.all([
+        getReaders(),
+        getSiteLicense().catch(() => ({ data: null })),
+      ]);
       const data = Array.isArray(body) ? body : body?.data?.readers || [];
       setReaders(data);
+      setLicenseUsage(lic.data);
       setSelected((prev) => (prev ? data.find((r) => r.id === prev.id) || null : null));
     } catch (e) {
       toastApiFailure(e, 'Fixed readers');
@@ -423,11 +519,37 @@ function FixedReaderList() {
     load();
   }, []);
 
+  const fixedSlotsFull =
+    licenseUsage?.max_fixed != null
+    && (licenseUsage.fixed_licensed || 0) >= licenseUsage.max_fixed;
+
+  const toggleReaderLicense = async (reader) => {
+    if (!isSuperAdmin || !reader) return;
+    setLicenseBusy(true);
+    try {
+      if (isReaderLicensed(reader)) {
+        await revokeReaderLicense(reader.id);
+        showToast('Fixed reader license revoked', 'success');
+      } else {
+        await issueReaderLicense(reader.id);
+        showToast('Fixed reader license issued', 'success');
+      }
+      await load();
+    } catch (e) {
+      toastApiFailure(e, 'Reader license');
+    } finally {
+      setLicenseBusy(false);
+    }
+  };
+
   const query = search.trim().toLowerCase();
   const filtered = useMemo(() => {
     if (!query) return readers;
     return readers.filter((r) => {
-      const hay = [r.name, r.readerType, r.ipAddress, r.mode, r.connectionStatus]
+      const hay = [
+        r.name, r.readerType, r.ipAddress, r.mode, r.connectionStatus,
+        isReaderLicensed(r) ? 'licensed' : 'unlicensed',
+      ]
         .join(' ')
         .toLowerCase();
       return hay.includes(query);
@@ -496,11 +618,20 @@ function FixedReaderList() {
     const e = {};
     if (!form.name.trim()) e.name = 'Reader name is required';
     if (!form.readerType) e.readerType = 'Reader type is required';
-    if (!form.ipAddress.trim()) e.ipAddress = 'IP address is required';
+    const ip = form.ipAddress.trim();
+    if (!ip) e.ipAddress = 'IP address is required';
+    else {
+      const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+      if (!m || m.slice(1).some((o) => Number(o) > 255)) {
+        e.ipAddress = 'Enter a valid IPv4 address (each octet 0–255)';
+      }
+    }
     const port = Number(form.port);
     if (!Number.isInteger(port) || port < 1 || port > 65535) e.port = 'Port must be between 1 and 65535';
     const count = Number(form.antennaCount);
     if (!Number.isInteger(count) || count < 1 || count > 32) e.antennaCount = 'Antenna count must be between 1 and 32';
+    const tx = Number(form.txPower);
+    if (!Number.isInteger(tx) || tx < 0 || tx > 30) e.txPower = 'TX power must be between 0 and 30 dBm';
     setErrors(e);
     return Object.keys(e).length === 0;
   };
@@ -565,7 +696,7 @@ function FixedReaderList() {
     });
   };
 
-  const fmtDate = (v) => (v ? new Date(v).toLocaleString() : '—');
+  const fmtDate = (v) => formatDateTime(v);
   const numInput = (key, props = {}) => (
     <input
       type="number"
@@ -607,7 +738,10 @@ function FixedReaderList() {
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <span>{r.name}</span>
-                  <StatusBadge status={r.connectionStatus} />
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <LicenseBadge licensed={isReaderLicensed(r)} />
+                    <StatusBadge status={r.connectionStatus} />
+                  </div>
                 </div>
                 <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400 }}>
                   {r.readerType} · {r.ipAddress}:{r.port} · {r.mode}
@@ -639,6 +773,7 @@ function FixedReaderList() {
                     { label: 'TX Power', value: String(selected.txPower) },
                     { label: 'Read Duration (ms)', value: String(selected.readDuration) },
                     { label: 'Item Seen', value: `${selected.itemSeen} (${selected.itemSeenEnabled ? 'Enabled' : 'Disabled'})` },
+                    { label: 'License', value: <LicenseBadge licensed={isReaderLicensed(selected)} /> },
                     { label: 'Connection Status', value: <StatusBadge status={selected.connectionStatus} /> },
                     { label: 'Created', value: fmtDate(selected.createdAt) },
                     { label: 'Updated', value: fmtDate(selected.updatedAt) },
@@ -671,10 +806,27 @@ function FixedReaderList() {
                   </table>
                 )}
 
-                {isAdmin && (
-                  <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 24 }}>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEdit(selected)}>Edit</button>
-                    <button type="button" className="btn btn-danger btn-sm" onClick={() => remove(selected)}>Delete</button>
+                {(isAdmin || isSuperAdmin) && (
+                  <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 24, flexWrap: 'wrap' }}>
+                    {isSuperAdmin && (
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${isReaderLicensed(selected) ? 'btn-secondary' : 'btn-primary'}`}
+                        disabled={licenseBusy || (!isReaderLicensed(selected) && fixedSlotsFull)}
+                        title={!isReaderLicensed(selected) && fixedSlotsFull ? 'Fixed reader license slots are full' : undefined}
+                        onClick={() => toggleReaderLicense(selected)}
+                      >
+                        {licenseBusy
+                          ? 'Working…'
+                          : isReaderLicensed(selected) ? 'Revoke license' : 'Issue license'}
+                      </button>
+                    )}
+                    {isAdmin && (
+                      <>
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEdit(selected)}>Edit</button>
+                        <button type="button" className="btn btn-danger btn-sm" onClick={() => remove(selected)}>Delete</button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -747,7 +899,8 @@ function FixedReaderList() {
               </div>
               <div className="form-group">
                 <label>TX Power</label>
-                {numInput('txPower')}
+                {numInput('txPower', { min: 0, max: 30 })}
+                {errors.txPower && <span className="field-error">{errors.txPower}</span>}
               </div>
               <div className="form-group">
                 <label>Read Duration (ms)</label>

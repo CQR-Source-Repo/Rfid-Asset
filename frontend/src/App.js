@@ -1,9 +1,9 @@
 import { useState, useRef, useEffect } from 'react';
-import { BrowserRouter, Routes, Route, NavLink, useNavigate, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, NavLink, useNavigate, Navigate, useLocation } from 'react-router-dom';
 import {
   LayoutDashboard, Package, Tag, MapPin, Users, History,
   Bell, BarChart2, ClipboardList, Upload, ChevronDown,
-  Menu, X, LogOut, Settings as SettingsIcon, Truck, TrendingDown, Smartphone, Building2, ScanLine,
+  Menu, X, LogOut, Settings as SettingsIcon, Truck, TrendingDown, Smartphone, Building2, ScanLine, KeyRound,
 } from 'lucide-react';
 import AppBrand from './components/AppBrand';
 import { BrandingProvider, useBranding } from './BrandingContext';
@@ -26,10 +26,13 @@ import ProfileSettings   from './pages/ProfileSettings';
 import Depreciation      from './pages/Depreciation';
 import HandheldDevices   from './pages/HandheldDevices';
 import UnassignedTags    from './pages/UnassignedTags';
+import LicenseSettings   from './pages/LicenseSettings';
 import { AuthProvider, useAuth } from './AuthContext';
 import { ToastProvider }         from './Toast';
 import ToastRouteSync            from './ToastRouteSync';
 import SelectEnhancer            from './components/SelectEnhancer';
+import { getAlerts, getAlertsUnreadCount, markAlertRead, getSiteLicense } from './api';
+import { formatDateTime } from './utils/dateFormat';
 import './App.css';
 
 /* ─── Design tokens (theme-aware sidebar chrome) ─────────────── */
@@ -186,6 +189,178 @@ function IconBtn({ onClick, title, children }) {
   );
 }
 
+const ALERT_FILTER_LABELS = { asset: 'Asset', inventory: 'Inventory', attribute: 'Attribute', maintenance: 'Maintenance' };
+
+/* ─── Alerts dropdown (header) ───────────────────────────────── */
+function AlertsDropdown() {
+  const [open, setOpen] = useState(false);
+  const [unread, setUnread] = useState(0);
+  const [alerts, setAlerts] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const ref = useRef(null);
+  const navigate = useNavigate();
+  const theme = useChromeTheme();
+
+  const refreshCount = async () => {
+    try {
+      const r = await getAlertsUnreadCount();
+      setUnread(Number(r.data?.count) || 0);
+    } catch {
+      /* ignore polling errors */
+    }
+  };
+
+  const loadAlerts = async () => {
+    setLoading(true);
+    try {
+      const r = await getAlerts();
+      const rows = Array.isArray(r.data) ? r.data : [];
+      setAlerts(rows.slice(0, 20));
+      setUnread(rows.filter((a) => !a.is_read).length);
+    } catch {
+      setAlerts([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    refreshCount();
+    const id = setInterval(refreshCount, 30000);
+    return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    const handler = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, []);
+
+  const toggle = async () => {
+    const next = !open;
+    setOpen(next);
+    if (next) await loadAlerts();
+  };
+
+  const openAlert = async (alert) => {
+    if (!alert.is_read) {
+      try {
+        await markAlertRead(alert.id);
+        setAlerts((prev) => prev.map((a) => (a.id === alert.id ? { ...a, is_read: 1 } : a)));
+        setUnread((n) => Math.max(0, n - 1));
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const goToAlerts = () => {
+    setOpen(false);
+    navigate('/rules-alerts');
+  };
+
+  const badgeLabel = unread > 99 ? '99+' : String(unread);
+
+  return (
+    <div ref={ref} style={{ position: 'relative' }}>
+      <button
+        type="button"
+        onClick={toggle}
+        title={unread > 0 ? `${unread} unread alert${unread === 1 ? '' : 's'}` : 'Alerts'}
+        className={`alerts-bell-btn${unread > 0 ? ' alert-bell-shake' : ''}`}
+        style={{
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          width: 36, height: 36, borderRadius: 9, position: 'relative',
+          background: open ? `${theme.accent}1f` : 'transparent',
+          border: `1.5px solid ${open ? theme.accent : '#e2e8f0'}`,
+          cursor: 'pointer', color: open ? theme.accent : '#64748b',
+          transition: 'all 0.15s ease',
+        }}
+      >
+        <Bell size={17} strokeWidth={2} />
+        {unread > 0 && (
+          <span className="alerts-bell-badge" aria-label={`${unread} unread`}>
+            {badgeLabel}
+          </span>
+        )}
+      </button>
+
+      {open && (
+        <div className="alerts-dropdown-panel" style={{
+          position: 'absolute', top: 'calc(100% + 8px)', right: 0,
+          width: 360, maxHeight: 420,
+          background: '#fff', borderRadius: 12,
+          boxShadow: '0 8px 32px rgba(0,0,0,0.12), 0 2px 8px rgba(0,0,0,0.06)',
+          border: '1px solid #e2e8f0', overflow: 'hidden', zIndex: 200,
+          animation: 'settingsDropIn 0.18s ease',
+          display: 'flex', flexDirection: 'column',
+        }}>
+          <div style={{
+            padding: '10px 14px 8px', borderBottom: '1px solid #f1f5f9',
+            display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+          }}>
+            <div style={{
+              fontSize: 11, fontWeight: 700, letterSpacing: '0.08em',
+              textTransform: 'uppercase', color: '#94a3b8',
+            }}>
+              Alerts{unread > 0 ? ` (${unread})` : ''}
+            </div>
+            <button
+              type="button"
+              onClick={goToAlerts}
+              style={{
+                background: 'none', border: 'none', cursor: 'pointer',
+                color: theme.accent, fontSize: 12, fontWeight: 600, padding: 0,
+              }}
+            >
+              View all
+            </button>
+          </div>
+
+          <div style={{ overflowY: 'auto', flex: 1 }}>
+            {loading && (
+              <div style={{ padding: 24, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>Loading…</div>
+            )}
+            {!loading && alerts.length === 0 && (
+              <div style={{ padding: 28, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>No alerts</div>
+            )}
+            {!loading && alerts.map((a) => (
+              <button
+                key={a.id}
+                type="button"
+                onClick={() => openAlert(a)}
+                className="alerts-dropdown-item"
+                style={{
+                  display: 'block', width: '100%', textAlign: 'left',
+                  padding: '10px 14px', border: 'none', cursor: 'pointer',
+                  background: a.is_read ? '#fff' : '#fffbeb',
+                  borderBottom: '1px solid #f8fafc',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+                  <span style={{ fontSize: 13, fontWeight: a.is_read ? 500 : 650, color: '#1e293b' }}>
+                    {a.rule_name || 'Alert'}
+                  </span>
+                  <span style={{ fontSize: 11, color: '#94a3b8', flexShrink: 0 }}>
+                    {ALERT_FILTER_LABELS[a.filter_type] || a.filter_type || ''}
+                  </span>
+                </div>
+                <div style={{ fontSize: 12, color: '#64748b', lineHeight: 1.4 }}>
+                  {a.description || '—'}
+                </div>
+                <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>
+                  {formatDateTime(a.alert_time)}
+                  {a.asset_serial ? ` · ${a.asset_serial}` : ''}
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ─── Settings dropdown ──────────────────────────────────────── */
 function SettingsDropdown() {
   const [open, setOpen] = useState(false);
@@ -202,6 +377,7 @@ function SettingsDropdown() {
 
   const items = [
     { icon: Building2, label: 'Profile', path: '/settings/profile', desc: 'Logo, favicon, app name, tagline & theme' },
+    { icon: KeyRound, label: 'License', path: '/settings/license', desc: 'Asset limits, reader slots & expiry' },
     { icon: Tag, label: 'Tag Management', path: '/settings', desc: 'Manage tag types & tag recommendations' },
     { icon: Truck, label: 'Vendors', path: '/settings/vendors', desc: 'Manage asset vendors & suppliers' },
   ];
@@ -307,6 +483,7 @@ function TopBar() {
       minHeight: 56,
       height: 56,
     }}>
+      <AlertsDropdown />
       <div
         style={{
           width: 36,
@@ -331,6 +508,15 @@ function SuperAdminRoute({ children }) {
   return children;
 }
 
+function AdminRoute({ children }) {
+  const { currentUser } = useAuth();
+  const profile = currentUser?.profile_type;
+  if (profile !== 'super_admin' && profile !== 'admin') {
+    return <Navigate to="/" replace />;
+  }
+  return children;
+}
+
 function RequireAuth({ children }) {
   const { currentUser } = useAuth();
   if (!currentUser) return <Navigate to="/login" replace />;
@@ -348,8 +534,28 @@ function Sidebar({ mobileOpen, onMobileClose }) {
   const { currentUser, logout } = useAuth();
   const { branding } = useBranding();
   const theme = useChromeTheme();
+  const location = useLocation();
   const isSuperAdmin = currentUser?.profile_type === 'super_admin';
   const isAdmin      = currentUser?.profile_type === 'admin' || isSuperAdmin;
+  const [license, setLicense] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    getSiteLicense()
+      .then((r) => { if (!cancelled) setLicense(r.data); })
+      .catch(() => { if (!cancelled) setLicense(null); });
+    return () => { cancelled = true; };
+  }, [currentUser?.id, location.pathname]);
+
+  const assetCount = Number(license?.asset_count) || 0;
+  const assetLimit = license?.asset_limit;
+  const hasAssetCap = assetLimit != null;
+  const assetPct = hasAssetCap && assetLimit > 0
+    ? Math.min(100, Math.round((assetCount / assetLimit) * 100))
+    : 0;
+  const assetLimitReached = hasAssetCap && assetCount >= assetLimit;
+  const licenseExpired = Boolean(license?.expired);
+  const barColor = assetLimitReached ? '#f87171' : assetPct >= 85 ? '#fbbf24' : '#34d399';
 
   return (
     <nav style={{
@@ -376,6 +582,64 @@ function Sidebar({ mobileOpen, onMobileClose }) {
               logoUrl={branding.logo_url}
               variant="sidebar"
             />
+            {license && (
+              <div style={{
+                marginTop: 10,
+                padding: '8px 10px',
+                borderRadius: 10,
+                background: 'rgba(255,255,255,0.08)',
+                border: `1px solid ${assetLimitReached || licenseExpired ? 'rgba(251,191,36,0.35)' : 'rgba(255,255,255,0.12)'}`,
+              }}>
+                <div style={{
+                  display: 'flex', justifyContent: 'space-between', alignItems: 'baseline',
+                  gap: 8, marginBottom: 6,
+                }}>
+                  <span style={{ fontSize: 10.5, fontWeight: 600, color: S.muted, letterSpacing: 0.3 }}>
+                    ASSET LICENSE
+                  </span>
+                  <span style={{
+                    fontSize: 11.5, fontWeight: 700,
+                    color: assetLimitReached ? '#fca5a5' : '#fff',
+                  }}>
+                    {hasAssetCap ? `${assetCount} / ${assetLimit}` : `${assetCount} · Unlimited`}
+                  </span>
+                </div>
+                {hasAssetCap && (
+                  <div style={{
+                    height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.12)',
+                    overflow: 'hidden', marginBottom: 6,
+                  }}>
+                    <div style={{
+                      height: '100%', width: `${assetPct}%`, borderRadius: 999,
+                      background: barColor, transition: 'width 0.25s ease',
+                    }} />
+                  </div>
+                )}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                  {assetLimitReached && (
+                    <span style={{
+                      fontSize: 10, fontWeight: 600, padding: '2px 7px', borderRadius: 999,
+                      background: 'rgba(248,113,113,0.25)', color: '#fecaca',
+                    }}>
+                      Asset limit reached
+                    </span>
+                  )}
+                  {licenseExpired && (
+                    <span style={{
+                      fontSize: 10, fontWeight: 600, padding: '2px 7px', borderRadius: 999,
+                      background: 'rgba(251,191,36,0.25)', color: '#fde68a',
+                    }}>
+                      License expired
+                    </span>
+                  )}
+                  {!assetLimitReached && !licenseExpired && hasAssetCap && (
+                    <span style={{ fontSize: 10, color: S.muted }}>
+                      {Math.max(0, assetLimit - assetCount)} remaining
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
           {mobileOpen !== undefined && (
             <IconBtn onClick={onMobileClose} title="Close"><X size={16} /></IconBtn>
@@ -412,7 +676,7 @@ function Sidebar({ mobileOpen, onMobileClose }) {
           <SidebarDivider />
           <SectionLabel label="Reports" />
           <NavItem to="/reports"       icon={BarChart2}     label="Reports"        />
-          <NavItem to="/audit-log"     icon={ClipboardList} label="User Audit Log" />
+          {isAdmin && <NavItem to="/audit-log" icon={ClipboardList} label="User Audit Log" />}
 
           <SidebarDivider />
           <SectionLabel label="Finance" />
@@ -457,28 +721,9 @@ function MobileOverlay({ open, onClose }) {
 
 /* ─── App Shell ──────────────────────────────────────────────── */
 function AppShell() {
-  const { logout } = useAuth();
   const { branding } = useBranding();
   const theme = useChromeTheme();
-  const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
-
-  useEffect(() => {
-    let handlingPop = false;
-
-    const onPopState = () => {
-      if (handlingPop) return;
-      handlingPop = true;
-      logout().finally(() => {
-        navigate('/login', { replace: true });
-      });
-    };
-
-    window.addEventListener('popstate', onPopState);
-    return () => {
-      window.removeEventListener('popstate', onPopState);
-    };
-  }, [logout, navigate]);
 
   return (
     <div style={{ display: 'flex', height: '100vh', overflow: 'hidden', background: theme.contentBg }}>
@@ -527,14 +772,15 @@ function AppShell() {
             <Route path="/locations"             element={<Locations />} />
             <Route path="/unassigned-tags"       element={<UnassignedTags />} />
             <Route path="/movements"             element={<Movements />} />
-            <Route path="/import"                element={<Import />} />
+            <Route path="/import"                element={<AdminRoute><Import /></AdminRoute>} />
             <Route path="/users"                 element={<UsersPage />} />
-            <Route path="/handheld-devices"      element={<HandheldDevices />} />
+            <Route path="/handheld-devices"      element={<AdminRoute><HandheldDevices /></AdminRoute>} />
             <Route path="/rules-alerts"          element={<RulesAlerts />} />
             <Route path="/reports"               element={<Reports />} />
-            <Route path="/audit-log"             element={<AuditLog />} />
+            <Route path="/audit-log"             element={<AdminRoute><AuditLog /></AdminRoute>} />
             <Route path="/settings"             element={<SuperAdminRoute><AppSettings /></SuperAdminRoute>} />
             <Route path="/settings/profile"   element={<SuperAdminRoute><ProfileSettings /></SuperAdminRoute>} />
+            <Route path="/settings/license"   element={<SuperAdminRoute><LicenseSettings /></SuperAdminRoute>} />
             <Route path="/settings/tag-types" element={<SuperAdminRoute><TagTypesSettings /></SuperAdminRoute>} />
             <Route path="/settings/vendors"   element={<SuperAdminRoute><VendorsSettings /></SuperAdminRoute>} />
             <Route path="/depreciation"          element={<Depreciation />} />

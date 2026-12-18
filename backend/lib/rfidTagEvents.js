@@ -116,15 +116,23 @@ function defaultMode(eventType) {
 async function ingestBatch(conn, reads) {
   const names = [...new Set(reads.map((r) => r.readerName))];
   const [readerRows] = await conn.query(
-    'SELECT id, name, reader_type, ip_address, mode FROM readers WHERE name IN (?)',
+    'SELECT id, name, reader_type, ip_address, mode, license_issued_at FROM readers WHERE name IN (?)',
     [names]
   );
   const readerByName = new Map(readerRows.map((r) => [r.name.toLowerCase(), r]));
 
   const accepted = [];
+  const unlicensedReaders = new Set();
+  let unlicensedReadCount = 0;
   const ordered = [...reads].sort((a, b) => a.eventDate - b.eventDate);
   for (const r of ordered) {
     const reader = readerByName.get(r.readerName.toLowerCase());
+    // Known reader without a license slot: reject (hard). Unknown names stay in unknownReaders.
+    if (reader && !reader.license_issued_at) {
+      unlicensedReaders.add(reader.name);
+      unlicensedReadCount += 1;
+      continue;
+    }
     const row = {
       ...r,
       readerType: r.readerType || reader?.reader_type || '',
@@ -151,11 +159,14 @@ async function ingestBatch(conn, reads) {
   const assetSummary = await linkAssets(conn, accepted);
 
   const unknownReaders = names.filter((n) => !readerByName.has(n.toLowerCase()));
+  const rejectedForLicense = unlicensedReadCount;
   return {
     accepted: accepted.length,
-    duplicates: reads.length - accepted.length,
+    duplicates: Math.max(0, reads.length - accepted.length - rejectedForLicense),
     ...assetSummary,
     unknownReaders,
+    unlicensedReaders: [...unlicensedReaders],
+    unlicensedReadCount: rejectedForLicense,
   };
 }
 

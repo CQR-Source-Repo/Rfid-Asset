@@ -3,6 +3,7 @@ import api, { bulkDeleteRules, getAttributeList, getRules } from '../api';
 import { toastApiFailure } from '../apiErrorHandling';
 import ConfirmModal from '../components/ConfirmModal';
 import { useToast } from '../Toast';
+import { formatDateTime } from '../utils/dateFormat';
 
 const RULES_PAGE_SIZES = [10, 25, 50, 100];
 
@@ -392,7 +393,29 @@ function RuleWizard({ locations, assetTypes, onClose, onSaved, editRule }) {
             </div>
             <div className="modal-actions">
               <button className="btn btn-secondary" onClick={goBackToLocationStep}>← Back</button>
-              <button className="btn btn-primary" onClick={() => setStep(4)}>Next →</button>
+              <button
+                className="btn btn-primary"
+                onClick={() => {
+                  if (filterType === 'asset' && needsDuration) {
+                    const n = Number(form.duration_value);
+                    if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+                      showToast('Duration is required and must be a whole number of 1 or more', 'error');
+                      return;
+                    }
+                  }
+                  if (filterType === 'inventory') {
+                    const n = Number(form.inventory_value);
+                    if (form.inventory_value === '' || form.inventory_value == null
+                      || !Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
+                      showToast('Inventory count is required and must be a whole number of 0 or more', 'error');
+                      return;
+                    }
+                  }
+                  setStep(4);
+                }}
+              >
+                Next →
+              </button>
             </div>
           </div>
         )}
@@ -542,7 +565,7 @@ function AlertsTab({ onUnreadChange }) {
             {alerts.map(a => (
               <tr key={a.id} style={{ background: a.is_read ? 'inherit' : '#fffbeb', fontWeight: a.is_read ? 400 : 500 }}>
                 <td><FilterBadge type={a.filter_type} /><span style={{ marginLeft: 6, fontSize: 13 }}>{a.rule_name}</span></td>
-                <td style={{ fontSize: 12, color: '#666' }}>{new Date(a.alert_time).toLocaleString()}</td>
+                <td style={{ fontSize: 12, color: '#666' }}>{formatDateTime(a.alert_time)}</td>
                 <td style={{ fontSize: 13 }}>{a.description}</td>
                 <td style={{ fontSize: 13 }}>{a.asset_serial || '—'}</td>
                 <td style={{ fontSize: 13 }}>{a.asset_type || '—'}</td>

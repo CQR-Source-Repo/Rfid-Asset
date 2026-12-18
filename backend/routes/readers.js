@@ -18,6 +18,8 @@ const {
   parseReaderSaveBody,
   rebuildAntennas,
 } = require('../lib/readers');
+const authorizeRoles = require('../middleware/authorizeRoles');
+const { assertCanIssueFixed, withLicenseLock } = require('../lib/siteLicense');
 
 function throwIfInvalid(parsed) {
   if (parsed.error) throw validationError(parsed.error, parsed.field);
@@ -148,6 +150,53 @@ router.delete('/:id', async (req, res) => {
   await db.query('DELETE FROM readers WHERE id = ?', [existing.id]);
   await audit.log('Settings', 'Deleted', `Reader "${existing.name}" was deleted`, req.auditUser, req.auditUserId);
   ok(res, 'Reader deleted', { deleted: existing.name });
+});
+
+/** Issue fixed-reader license slot (Super Admin) */
+router.post('/:id/license', authorizeRoles('super_admin'), async (req, res) => {
+  const existing = await requireReader(req.params.id);
+  if (existing.license_issued_at) {
+    return ok(res, 'Already licensed', await getReaderWithAntennas(existing.id));
+  }
+  try {
+    await withLicenseLock(async (conn) => {
+      const slotErr = await assertCanIssueFixed(conn);
+      if (slotErr) {
+        const e = new Error(slotErr.body?.message || 'Fixed slots full');
+        e.slotErr = slotErr;
+        throw e;
+      }
+      await conn.query(
+        'UPDATE readers SET license_issued_at = CURRENT_TIMESTAMP WHERE id = ?',
+        [existing.id]
+      );
+    });
+  } catch (e) {
+    if (e.slotErr) return res.status(e.slotErr.status).json(e.slotErr.body);
+    throw e;
+  }
+  await audit.log(
+    'Settings',
+    'Modified',
+    `License issued for fixed reader "${existing.name}"`,
+    req.auditUser,
+    req.auditUserId
+  );
+  ok(res, 'License issued', await getReaderWithAntennas(existing.id));
+});
+
+/** Revoke fixed-reader license slot (Super Admin) */
+router.delete('/:id/license', authorizeRoles('super_admin'), async (req, res) => {
+  const existing = await requireReader(req.params.id);
+  await db.query('UPDATE readers SET license_issued_at = NULL WHERE id = ?', [existing.id]);
+  await audit.log(
+    'Settings',
+    'Modified',
+    `License revoked for fixed reader "${existing.name}"`,
+    req.auditUser,
+    req.auditUserId
+  );
+  ok(res, 'License revoked', await getReaderWithAntennas(existing.id));
 });
 
 router.use(envelopeNotFound);

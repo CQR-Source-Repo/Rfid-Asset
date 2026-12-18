@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { Package, MapPin, Layers, ScanLine, CircleOff } from 'lucide-react';
-import api, { getDashboard, getDashboardLocation, getLocations } from '../api';
+import { getDashboard, getDashboardLocation, getLocations } from '../api';
 import { toastApiFailure } from '../apiErrorHandling';
 import {
   DashboardChartCard,
@@ -16,11 +17,11 @@ const MAP_STORAGE_KEY = 'rfid_dashboard_map_image';
 const PINS_STORAGE_KEY = 'rfid_dashboard_pins'; // { locationId: { x%, y% } }
 
 const STAT_METRICS = [
-  { label: 'Total Assets', key: 'total_assets', icon: Package, tone: 'assets' },
-  { label: 'Locations', key: 'total_locations', icon: MapPin, tone: 'locations' },
-  { label: 'Asset Types', key: 'total_types', icon: Layers, tone: 'types' },
-  { label: 'Tagged', key: 'tagged', icon: ScanLine, tone: 'tagged' },
-  { label: 'Untagged', key: 'untagged', icon: CircleOff, tone: 'untagged' },
+  { label: 'Total Assets', key: 'total_assets', icon: Package, tone: 'assets', to: '/assets' },
+  { label: 'Locations', key: 'total_locations', icon: MapPin, tone: 'locations', to: '/locations' },
+  { label: 'Asset Types', key: 'total_types', icon: Layers, tone: 'types', to: '/asset-types' },
+  { label: 'Tagged', key: 'tagged', icon: ScanLine, tone: 'tagged', report: { preset: 'tagged', locationScope: true } },
+  { label: 'Untagged', key: 'untagged', icon: CircleOff, tone: 'untagged', report: { preset: 'untagged', locationScope: true } },
 ];
 
 const idKey = (id) => (id === null || id === undefined || id === '' ? null : String(id));
@@ -191,8 +192,8 @@ function DashLocNode({ loc, depth = 0, pins, selectedLocationId, showPinPanel, p
 
 // ── Main Dashboard ─────────────────────────────────────────────
 export default function Dashboard() {
+  const navigate = useNavigate();
   const [data, setData] = useState(null);
-  const [recentAlerts, setRecentAlerts] = useState([]);
   const [mapImage, setMapImage] = useState(() => localStorage.getItem(MAP_STORAGE_KEY) || null);
   const [pins, setPins] = useState(() => { try { return JSON.parse(localStorage.getItem(PINS_STORAGE_KEY) || '{}'); } catch { return {}; } });
   const [placingPin, setPlacingPin] = useState(null); // locationId being placed
@@ -201,6 +202,15 @@ export default function Dashboard() {
   const [locations, setLocations] = useState([]);
   const [locationSearch, setLocationSearch] = useState('');
   const [showPinPanel, setShowPinPanel] = useState(false);
+
+  const openCustomReport = useCallback((report = {}) => {
+    const params = new URLSearchParams({ tab: 'overall', from: 'dashboard' });
+    if (report.preset) params.set('preset', report.preset);
+    if (report.locationScope && selectedLocation?.id) {
+      params.set('location_id', String(selectedLocation.id));
+    }
+    navigate(`/reports?${params.toString()}`);
+  }, [navigate, selectedLocation?.id]);
   const [popupDetail, setPopupDetail] = useState(null);
   const [popupLoading, setPopupLoading] = useState(false);
   const [dashboardLoading, setDashboardLoading] = useState(true);
@@ -240,8 +250,6 @@ export default function Dashboard() {
   }, [selectedLocation?.id]);
 
   useEffect(() => {
-    api.get('/alerts').then(r => setRecentAlerts(r.data.slice(0, 3)))
-      .catch((e) => toastApiFailure(e, 'Alerts'));
     // Use getLocations() so user_id is automatically attached → server filters by privilege
     getLocations().then(r => setLocations(r.data))
       .catch((e) => toastApiFailure(e, 'Locations'));
@@ -254,16 +262,43 @@ export default function Dashboard() {
 
   const handleMapUpload = (e) => {
     const file = e.target.files[0];
+    e.target.value = '';
     if (!file) return;
+
+    const allowed = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/jpg']);
+    const extOk = /\.(jpe?g|png|webp)$/i.test(file.name || '');
+    if (!allowed.has(file.type) && !extOk) {
+      toastApiFailure(
+        { response: { data: { message: 'Map must be a JPG, PNG, or WebP image' } } },
+        'Dashboard map'
+      );
+      return;
+    }
+    // Keep under browser localStorage quota (~2–5 MB practical for data URLs)
+    const maxBytes = 2 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      toastApiFailure(
+        { response: { data: { message: 'Map image must be 2 MB or smaller' } } },
+        'Dashboard map'
+      );
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = (evt) => {
-      setMapImage(evt.target.result);
-      localStorage.setItem(MAP_STORAGE_KEY, evt.target.result);
-      savePins({});
-      setPlacingPin(null);
+      try {
+        localStorage.setItem(MAP_STORAGE_KEY, evt.target.result);
+        setMapImage(evt.target.result);
+        savePins({});
+        setPlacingPin(null);
+      } catch (err) {
+        toastApiFailure(
+          { response: { data: { message: 'Could not save map — storage is full. Use a smaller image.' } } },
+          'Dashboard map'
+        );
+      }
     };
     reader.readAsDataURL(file);
-    e.target.value = '';
   };
 
   const clearMap = () => { setMapImage(null); localStorage.removeItem(MAP_STORAGE_KEY); savePins({}); };
@@ -350,19 +385,26 @@ export default function Dashboard() {
         )}
       </div>
 
-      {/* Stat cards */}
+      {/* Stat cards → list pages, or Custom Reports for Tagged/Untagged */}
       <div className="stat-cards">
-        {STAT_METRICS.map(({ label, key, icon: Icon, tone }) => {
+        {STAT_METRICS.map(({ label, key, icon: Icon, tone, to, report }) => {
           let value = '—';
           if (!dashboardLoading) {
             if (key === 'tagged') value = data?.rfid_breakdown?.tagged ?? '—';
             else if (key === 'untagged') value = data?.rfid_breakdown?.untagged ?? '—';
             else value = data?.[key] ?? '—';
           } else value = '...';
+          const goesToReport = !to && report;
           return (
-            <div
-              className={`stat-card ${STAT_CARD_CLASS[tone]}`}
+            <button
+              type="button"
+              className={`stat-card is-clickable ${STAT_CARD_CLASS[tone]}`}
               key={label}
+              title={goesToReport ? `Open Custom Reports · ${label}` : `Open ${label}`}
+              onClick={() => {
+                if (to) navigate(to);
+                else openCustomReport(report || {});
+              }}
             >
               <div className="stat-icon-wrap">
                 <Icon size={22} strokeWidth={2} aria-hidden />
@@ -371,7 +413,7 @@ export default function Dashboard() {
                 <span className="value">{value}</span>
                 <span className="label">{label}</span>
               </div>
-            </div>
+            </button>
           );
         })}
       </div>
@@ -472,7 +514,7 @@ export default function Dashboard() {
               )}
               <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer', marginBottom: 0 }}>
                 📁 Upload Map
-                <input type="file" accept="image/*" style={{ display: 'none' }} onChange={handleMapUpload} />
+                <input type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" style={{ display: 'none' }} onChange={handleMapUpload} />
               </label>
               {mapImage && <button className="btn btn-secondary btn-sm" onClick={clearMap}>✕ Clear</button>}
             </div>
@@ -492,7 +534,7 @@ export default function Dashboard() {
                 <div style={{ fontSize: 13, marginBottom: 16 }}>Upload a floor plan, site map, or world map image</div>
                 <label className="btn btn-primary" style={{ cursor: 'pointer' }}>
                   Upload Map Image
-                  <input type="file" accept="image/*" style={{ display: 'none' }} onChange={handleMapUpload} />
+                  <input type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" style={{ display: 'none' }} onChange={handleMapUpload} />
                 </label>
               </div>
             )}

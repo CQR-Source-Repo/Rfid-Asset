@@ -222,6 +222,7 @@ function slimAssetTypePreviewRow(row) {
     parent_name: row.parent_name,
     description: row.description,
     attributes: row.attributes,
+    attrTypes: row.attrTypes,
     _status: row._status,
     _errors: row._errors,
     _parentFix: row._parentFix,
@@ -245,6 +246,78 @@ async function withTransaction(pool, fn) {
   }
 }
 
+/**
+ * Split a list-attribute cell (e.g. "yes,no") into ordered, de-duplicated option values.
+ */
+function parseListOptionValues(raw) {
+  if (raw == null) return [];
+  const text = String(raw).trim();
+  if (!text) return [];
+  const seen = new Set();
+  const out = [];
+  for (const part of text.split(',')) {
+    const value = part.trim();
+    if (!value) continue;
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(value);
+  }
+  return out;
+}
+
+/** Merge option lists, preserving first-seen casing/order. */
+function mergeListOptionValues(...lists) {
+  const seen = new Set();
+  const out = [];
+  for (const list of lists) {
+    for (const raw of list || []) {
+      const value = String(raw == null ? '' : raw).trim();
+      if (!value) continue;
+      const key = value.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(value);
+    }
+  }
+  return out;
+}
+
+/**
+ * Insert any missing rows into attribute_list_options for a list attribute.
+ * Existing options are kept (import never wipes the dropdown).
+ */
+async function ensureAttributeListOptions(conn, attributeId, options) {
+  const desired = mergeListOptionValues(options);
+  if (!attributeId || !desired.length) return 0;
+
+  const [existing] = await conn.query(
+    'SELECT option_value FROM attribute_list_options WHERE attribute_id = ? ORDER BY sort_order, id',
+    [attributeId]
+  );
+  const existingKeys = new Set(
+    (existing || []).map((o) => String(o.option_value || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const toInsert = [];
+  let sortOrder = existing?.length || 0;
+  for (const value of desired) {
+    const key = value.toLowerCase();
+    if (existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    toInsert.push([attributeId, value, sortOrder++]);
+  }
+  if (!toInsert.length) return 0;
+
+  for (const batch of chunkArray(toInsert, 200)) {
+    const placeholders = batch.map(() => '(?,?,?)').join(',');
+    await conn.query(
+      `INSERT INTO attribute_list_options (attribute_id, option_value, sort_order) VALUES ${placeholders}`,
+      batch.flat()
+    );
+  }
+  return toInsert.length;
+}
+
 module.exports = {
   CHUNK_SIZE,
   chunkArray,
@@ -262,4 +335,7 @@ module.exports = {
   slimLocationPreviewRow,
   slimAssetTypePreviewRow,
   withTransaction,
+  parseListOptionValues,
+  mergeListOptionValues,
+  ensureAttributeListOptions,
 };

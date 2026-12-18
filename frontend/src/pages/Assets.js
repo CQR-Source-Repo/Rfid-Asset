@@ -3,7 +3,7 @@ import {
   getAssets, createAssetMultipart, updateAsset, updateAssetMultipart, deleteAsset, bulkDeleteAssets,
   getAssetTypes, getLocations, getLocationTree,
   getAssetAttributes, saveAssetAttributes, getAssetMovements,
-  getRfidTags, removeRfidTag, getUnassignedTags, getAttributes, getAttributeList,
+  getUnassignedTags, getAttributes, getAttributeList,
   getTagTypes, createTagType, updateTagType, deleteTagType, getTagRecommendationForAssetType,
   getVendors, createVendor, updateVendor, deleteVendor
 } from '../api';
@@ -16,6 +16,7 @@ import LocationTreeSelect from '../components/LocationTreeSelect';
 import { resolveImageUrl, PLACEHOLDER_IMAGE, TABLE_THUMB_PLACEHOLDER } from '../utils/imageUrl';
 import { buildLocationPath } from '../utils/locationTree';
 import { movementCells } from '../utils/movementDisplay';
+import { formatDate, formatDateTime } from '../utils/dateFormat';
 
 function detailDisplay(value) {
   if (value == null) return '—';
@@ -24,9 +25,7 @@ function detailDisplay(value) {
 }
 
 function formatDetailDate(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
+  return formatDateTime(iso);
 }
 
 function isAssetCustomImage(asset) {
@@ -149,179 +148,73 @@ function ConfirmModal({ title, message, subMessage, confirmLabel = 'Delete', con
   );
 }
 
-// ── RFID picker: live reader buffer + unassigned_tags ─────────
-function RfidField({ value, onChange, placeholder = 'Enter or select RFID tag...' }) {
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [pickerTab, setPickerTab] = useState('reader');
-
-  const openPicker = (tab) => {
-    setPickerTab(tab);
-    setPickerOpen(true);
-  };
-
-  return (
-    <>
-      <div className="field-wrap rfid-field">
-        <input
-          value={value || ''}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder={placeholder}
-        />
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm picker-btn"
-          title="Select tag from live reader"
-          onClick={() => openPicker('reader')}
-        >
-          Reader
-        </button>
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm picker-btn"
-          title="Select from unassigned tags"
-          onClick={() => openPicker('unassigned')}
-        >
-          Unassigned
-        </button>
-      </div>
-      <RfidPickerModal
-        open={pickerOpen}
-        initialTab={pickerTab}
-        onClose={() => setPickerOpen(false)}
-        onSelect={(tag) => {
-          onChange(tag);
-          setPickerOpen(false);
-        }}
-      />
-    </>
-  );
-}
-
-function RfidPickerModal({ open, initialTab = 'reader', onClose, onSelect }) {
-  const rfidPollErrLastRef = useRef(0);
-  const [tab, setTab] = useState(initialTab);
-  const [readerTags, setReaderTags] = useState([]);
+// ── RFID: dropdown from unassigned tags only (no manual entry) ─
+function RfidField({ value, onChange }) {
   const [unassigned, setUnassigned] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const current = value != null ? String(value).trim() : '';
 
   useEffect(() => {
-    if (!open) return;
-    setTab(initialTab === 'unassigned' ? 'unassigned' : 'reader');
-  }, [open, initialTab]);
+    let cancelled = false;
+    setLoading(true);
+    getUnassignedTags()
+      .then((r) => {
+        if (cancelled) return;
+        setUnassigned(Array.isArray(r.data) ? r.data : []);
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setUnassigned([]);
+          toastApiFailure(e, 'Unassigned tags');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    const load = () => {
-      getRfidTags()
-        .then((r) => setReaderTags(Array.isArray(r.data) ? r.data : []))
-        .catch((e) => {
-          const now = Date.now();
-          if (now - rfidPollErrLastRef.current > 12000) {
-            rfidPollErrLastRef.current = now;
-            toastApiFailure(e, 'RFID tags');
-          }
-        });
-      getUnassignedTags()
-        .then((r) => setUnassigned(Array.isArray(r.data) ? r.data : []))
-        .catch((e) => {
-          const now = Date.now();
-          if (now - rfidPollErrLastRef.current > 12000) {
-            rfidPollErrLastRef.current = now;
-            toastApiFailure(e, 'Unassigned tags');
-          }
-        });
-    };
-    load();
-    const interval = setInterval(load, 2000);
-    return () => clearInterval(interval);
-  }, [open]);
-
-  if (!open) return null;
-
-  const pickReader = async (tag) => {
-    try {
-      await removeRfidTag(tag);
-    } catch (e) {
-      toastApiFailure(e, 'RFID tag');
-      return;
+  const options = useMemo(() => {
+    const seen = new Set();
+    const list = [];
+    // Keep the asset's current tag visible when editing (it is not in unassigned).
+    if (current) {
+      seen.add(current.toLowerCase());
+      list.push({ value: current, label: current, current: true });
     }
-    onSelect(tag);
-  };
-
-  const pickUnassigned = (tag) => {
-    onSelect(tag);
-  };
-
-  const tabBtn = (id, label, count) => (
-    <button
-      type="button"
-      className={`tab-btn ${tab === id ? 'active' : ''}`}
-      onClick={() => setTab(id)}
-      style={{ flex: 1 }}
-    >
-      {label}{typeof count === 'number' ? ` (${count})` : ''}
-    </button>
-  );
+    unassigned.forEach((row) => {
+      const tag = row?.tag_value != null ? String(row.tag_value).trim() : '';
+      if (!tag) return;
+      const key = tag.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push({ value: tag, label: tag, current: false });
+    });
+    return list;
+  }, [unassigned, current]);
 
   return (
-    <div className="modal-overlay" style={{ zIndex: 200 }}>
-      <div className="modal" style={{ width: 440 }}>
-        <h2>Select RFID Tag</h2>
-        <p style={{ fontSize: 13, color: '#888', marginBottom: 12 }}>
-          Use a live reader scan or pick an unassigned tag. Unassigned tags are removed from the queue after the asset is saved.
-        </p>
-
-        <div className="detail-tabs" style={{ marginBottom: 12 }}>
-          {tabBtn('reader', 'From reader', readerTags.length)}
-          {tabBtn('unassigned', 'Unassigned', unassigned.length)}
-        </div>
-
-        {tab === 'reader' && (
-          readerTags.length === 0 ? (
-            <div style={{ textAlign: 'center', padding: '24px 0', color: '#aaa' }}>
-              <div style={{ fontSize: 24, marginBottom: 8 }}>📡</div>
-              Waiting for RFID reader…
-            </div>
-          ) : (
-            <div className="rfid-tag-list" style={{ maxHeight: 320 }}>
-              {readerTags.map((tag) => (
-                <div key={`reader-${tag}`} className="rfid-tag-item" onClick={() => pickReader(tag)}>
-                  <div>
-                    <code>{tag}</code>
-                    <div style={{ fontSize: 11, color: '#0ea5e9', marginTop: 2 }}>Live reader</div>
-                  </div>
-                  <span className="btn btn-primary btn-sm">Select</span>
-                </div>
-              ))}
-            </div>
-          )
-        )}
-
-        {tab === 'unassigned' && (
-          unassigned.length === 0 ? (
-            <div style={{ textAlign: 'center', padding: '24px 0', color: '#aaa' }}>
-              No unassigned tags available
-            </div>
-          ) : (
-            <div className="rfid-tag-list" style={{ maxHeight: 320 }}>
-              {unassigned.map((row) => (
-                <div key={`unp-${row.id}`} className="rfid-tag-item" onClick={() => pickUnassigned(row.tag_value)}>
-                  <div>
-                    <code>{row.tag_value}</code>
-                    <div style={{ fontSize: 11, color: '#b45309', marginTop: 2 }}>
-                      Unassigned{row.source ? ` · ${row.source}` : ''}
-                    </div>
-                  </div>
-                  <span className="btn btn-primary btn-sm">Select</span>
-                </div>
-              ))}
-            </div>
-          )
-        )}
-
-        <div className="modal-actions">
-          <button type="button" className="btn btn-secondary" onClick={onClose}>Close</button>
-        </div>
-      </div>
+    <div className="field-wrap">
+      <select
+        value={current}
+        onChange={(e) => onChange(e.target.value)}
+        disabled={loading}
+        aria-label="RFID tag"
+      >
+        <option value="">
+          {loading ? 'Loading tags…' : '— No RFID (optional) —'}
+        </option>
+        {options.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.current ? `${opt.label} (current)` : opt.label}
+          </option>
+        ))}
+      </select>
+      {!loading && options.length === 0 && (
+        <span className="field-hint" style={{ display: 'block', marginTop: 4, fontSize: 12, color: '#888' }}>
+          No unassigned tags available. Scan tags into Unassigned Tags first.
+        </span>
+      )}
     </div>
   );
 }
@@ -723,6 +616,8 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
   const [tab, setTab] = useState('trace');
   const [attrs, setAttrs] = useState([]);
   const [attrValues, setAttrValues] = useState({});
+  const [savedAttrValues, setSavedAttrValues] = useState({});
+  const [attrSaving, setAttrSaving] = useState(false);
   const [trace, setTrace] = useState([]);
   const [editModal, setEditModal] = useState(false);
   const [locationModal, setLocationModal] = useState(false);
@@ -751,9 +646,23 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
       const v = {};
       r.data.forEach(a => { v[a.attribute_id] = a.value || ''; });
       setAttrValues(v);
+      setSavedAttrValues(v);
     });
     getAssetMovements(asset.id).then(r => setTrace(r.data));
   }, [asset.id]);
+
+  const attrsDirty = useMemo(() => {
+    const ids = new Set([
+      ...Object.keys(attrValues),
+      ...Object.keys(savedAttrValues),
+    ]);
+    for (const id of ids) {
+      if (String(attrValues[id] ?? '') !== String(savedAttrValues[id] ?? '')) {
+        return true;
+      }
+    }
+    return false;
+  }, [attrValues, savedAttrValues]);
 
   const saveEdit = async () => {
     if (!canModify) { showToast('You do not have permission to modify assets', 'error'); return; }
@@ -816,9 +725,18 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
   }
 
   const saveAttrValues = async () => {
-    const payload = Object.entries(attrValues).map(([attribute_id, value]) => ({ attribute_id, value }));
-    await saveAssetAttributes(asset.id, payload);
-    showToast('Attributes saved successfully', 'success');
+    if (!canModify || !attrsDirty || attrSaving) return;
+    setAttrSaving(true);
+    try {
+      const payload = Object.entries(attrValues).map(([attribute_id, value]) => ({ attribute_id, value }));
+      await saveAssetAttributes(asset.id, payload);
+      setSavedAttrValues({ ...attrValues });
+      showToast('Attributes saved successfully', 'success');
+    } catch (e) {
+      toastApiFailure(e, 'Save attributes');
+    } finally {
+      setAttrSaving(false);
+    }
   };
 
   const pickEditAssetType = async (assetTypeId) => {
@@ -841,7 +759,24 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
 
   const changeLocation = async () => {
     if (!newLocationId) return;
-    await updateAsset(asset.id, { ...editForm, current_location_id: newLocationId, notes: locationNotes });
+    // Use the saved asset fields — not a possibly-cancelled Edit form draft (W-AST-024).
+    const payload = {
+      asset_code: asset.asset_code || '',
+      rfid_tag: asset.rfid_tag,
+      tag_type_id: asset.tag_type_id || '',
+      vendor_id: asset.vendor_id || '',
+      name: asset.name,
+      asset_type_id: asset.asset_type_id || '',
+      status: asset.status,
+      current_location_id: newLocationId,
+      notes: locationNotes,
+    };
+    try {
+      await updateAsset(asset.id, payload);
+    } catch (e) {
+      toastApiFailure(e, 'Change location');
+      return;
+    }
 
     // Refresh trace history so the "Trace History" tab reflects the new movement immediately
     try {
@@ -854,8 +789,7 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
     setLocationModal(false);
     setLocationNotes('');
     onRefresh({
-      ...editForm,
-      current_location_id: newLocationId,
+      ...payload,
       location_name: buildLocationPath(locations, newLocationId)
         || locations.find((l) => String(l.id) === String(newLocationId))?.name,
     });
@@ -967,7 +901,7 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
                   <tr key={t.id}>
                     <td>{cells.from}</td>
                     <td style={{ fontWeight: 500 }}>{cells.to}</td>
-                    <td>{movedAt.toLocaleString()}</td>
+                    <td>{formatDateTime(movedAt)}</td>
                     <td style={{ color: isCurrent ? '#7c8cf8' : '#555', fontSize: 13, fontWeight: isCurrent ? 500 : 400 }}>
                       {isCurrent ? `${duration.trim()} (now)` : duration.trim()}
                     </td>
@@ -1009,7 +943,16 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
                 </tbody>
               </table>
               <div style={{ marginTop: 16 }}>
-                {canModify && <button className="btn btn-primary" onClick={saveAttrValues}>Save Attributes</button>}
+                {canModify && (
+                  <button
+                    className="btn btn-primary"
+                    onClick={saveAttrValues}
+                    disabled={!attrsDirty || attrSaving}
+                    title={!attrsDirty ? 'No changes to save' : undefined}
+                  >
+                    {attrSaving ? 'Saving…' : 'Save Attributes'}
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -1039,6 +982,7 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
                 <label>Asset Name <span className="required">*</span></label>
                 <div className="field-wrap">
                   <input value={editForm.name} onChange={e => setEditForm({ ...editForm, name: e.target.value })} placeholder="Asset name" />
+                  {editErrors.name && <span className="field-error">{editErrors.name}</span>}
                 </div>
               </div>
               <div className="form-row">
@@ -1128,6 +1072,16 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
             </div>
             <div className="modal-actions">
               <button className="btn btn-secondary" onClick={() => {
+                setEditForm({
+                  asset_code: asset.asset_code || '',
+                  rfid_tag: asset.rfid_tag,
+                  tag_type_id: asset.tag_type_id || '',
+                  vendor_id: asset.vendor_id || '',
+                  name: asset.name,
+                  asset_type_id: asset.asset_type_id || '',
+                  current_location_id: asset.current_location_id || '',
+                  status: asset.status,
+                });
                 setEditModal(false);
                 setEditErrors({});
                 setEditImageFile(null);
@@ -1492,6 +1446,16 @@ function saveStoredAssetTableAttrColumns(cols) {
   } catch { /* ignore quota */ }
 }
 
+/** Drop stored columns whose attributes no longer exist (e.g. asset type deleted). */
+function pruneAssetTableAttrColumns(cols, catalog) {
+  const validNames = new Set(
+    (Array.isArray(catalog) ? catalog : [])
+      .map((a) => String(a?.name || '').trim())
+      .filter(Boolean)
+  );
+  return (Array.isArray(cols) ? cols : []).filter((c) => c?.name && validNames.has(c.name));
+}
+
 /** Match list values by attribute name (ids can differ per asset type). */
 function getAssetAttrValueDisplay(asset, attrName) {
   const attrs = asset.attributes || [];
@@ -1500,27 +1464,14 @@ function getAssetAttrValueDisplay(asset, attrName) {
   const v = row.value;
   if (v === null || v === undefined || String(v).trim() === '') return '—';
   if (row.attr_type === 'date' && v) {
-    const d = new Date(v);
-    if (!Number.isNaN(d.getTime())) {
-      return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
-    }
+    return formatDate(v);
   }
   return String(v);
 }
 
-/** `lastseen` from API — last seen time (latest movement) for the asset. */
+/** `lastseen` from API — RFID last seen only (Android / reader APIs). */
 function formatAssetLastSeenDisplay(raw) {
-  const v = raw ?? null;
-  if (v === null || v === undefined || String(v).trim() === '') return '—';
-  const d = new Date(v);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleString(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return formatDateTime(raw);
 }
 
 function AssetTableAttrColumnToggle({ expanded, onToggle, selectedCount }) {
@@ -1711,6 +1662,8 @@ export default function Assets() {
   const [filterType, setFilterType] = useState('');
   /** `''` | `in_inventory` | `missing` — GET `asset_inventory_status` */
   const [filterInventoryStatus, setFilterInventoryStatus] = useState('');
+  /** `''` | `tagged` | `untagged` — GET `rfid_status` */
+  const [filterRfidStatus, setFilterRfidStatus] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [confirmDialog, setConfirmDialog] = useState(null);
@@ -1738,8 +1691,9 @@ export default function Assets() {
     return currentLimit;
   };
 
-  const fetchAssets = (s, loc, typ, page, limit, sKey, sDir, invOverride) => {
+  const fetchAssets = (s, loc, typ, page, limit, sKey, sDir, invOverride, rfidOverride) => {
     const inv = invOverride !== undefined ? invOverride : filterInventoryStatus;
+    const rfid = rfidOverride !== undefined ? rfidOverride : filterRfidStatus;
     const q = {
       search: s || '',
       location_id: loc || '',
@@ -1750,6 +1704,7 @@ export default function Assets() {
       sort_dir: sDir || 'desc',
     };
     if (inv) q.asset_inventory_status = inv;
+    if (rfid) q.rfid_status = rfid;
     setLoading(true);
     return getAssets(q).then(r => {
       const data = r.data;
@@ -1783,7 +1738,7 @@ export default function Assets() {
 
   const load = useCallback(() => {
     return fetchAssets(search, filterLocation, filterType, currentPage, pageSize, sortKey, sortDir);
-  }, [search, filterLocation, filterType, filterInventoryStatus, currentPage, pageSize, sortKey, sortDir]);
+  }, [search, filterLocation, filterType, filterInventoryStatus, filterRfidStatus, currentPage, pageSize, sortKey, sortDir]);
 
   const refreshDetailAsset = useCallback((patch) => {
     setSelected((prev) => {
@@ -1806,6 +1761,17 @@ export default function Assets() {
     getLocationTree().then(r => setLocationTree(r.data)).catch((e) => toastApiFailure(e, 'Location tree'));
     getTagTypes().then(r => setTagTypes(r.data)).catch((e) => toastApiFailure(e, 'Tag types'));
     getVendors().then(r => setVendors(r.data)).catch((e) => toastApiFailure(e, 'Vendors'));
+    // Remove extra columns for attributes that no longer exist after type/attr deletes.
+    getAttributeList()
+      .then((r) => {
+        const catalog = Array.isArray(r.data) ? r.data : [];
+        setTableAttrColumns((prev) => {
+          const next = pruneAssetTableAttrColumns(prev, catalog);
+          if (next.length !== prev.length) saveStoredAssetTableAttrColumns(next);
+          return next;
+        });
+      })
+      .catch(() => { /* keep stored columns if catalog unavailable */ });
   }, []);
 
   useEffect(() => {
@@ -1839,15 +1805,22 @@ export default function Assets() {
     fetchAssets(search, filterLocation, filterType, 1, pageSize, sortKey, sortDir, val);
   };
 
-  const clearFilters = () => {
-    setSearch(''); setFilterLocation(''); setFilterType(''); setFilterInventoryStatus('');
+  const handleRfidStatusFilter = (val) => {
+    setFilterRfidStatus(val);
     setCurrentPage(1);
-    fetchAssets('', '', '', 1, pageSize, sortKey, sortDir, '');
+    fetchAssets(search, filterLocation, filterType, 1, pageSize, sortKey, sortDir, undefined, val);
+  };
+
+  const clearFilters = () => {
+    setSearch(''); setFilterLocation(''); setFilterType(''); setFilterInventoryStatus(''); setFilterRfidStatus('');
+    setCurrentPage(1);
+    fetchAssets('', '', '', 1, pageSize, sortKey, sortDir, '', '');
   };
 
   // Fetch and auto-correct page if current page exceeds new totalPages after a delete
-  const fetchAndClampPage = async (s, loc, typ, page, limit, sKey, sDir, invOverride) => {
+  const fetchAndClampPage = async (s, loc, typ, page, limit, sKey, sDir, invOverride, rfidOverride) => {
     const inv = invOverride !== undefined ? invOverride : filterInventoryStatus;
+    const rfid = rfidOverride !== undefined ? rfidOverride : filterRfidStatus;
     const q = {
       search: s || '',
       location_id: loc || '',
@@ -1858,6 +1831,7 @@ export default function Assets() {
       sort_dir: sDir || 'desc',
     };
     if (inv) q.asset_inventory_status = inv;
+    if (rfid) q.rfid_status = rfid;
     setLoading(true);
     try {
       const r = await getAssets(q);
@@ -1985,9 +1959,9 @@ export default function Assets() {
   );
 
   const selectedAssets = pagedItems.filter(i => checkedIds.has(i.id));
-  const hasFilters = search || filterLocation || filterType || filterInventoryStatus;
-  const tableColSpan = 11 + tableAttrColumns.length;
-  const tableMinWidth = 1250 + tableAttrColumns.length * 132;
+  const hasFilters = search || filterLocation || filterType || filterInventoryStatus || filterRfidStatus;
+  const tableColSpan = 12 + tableAttrColumns.length;
+  const tableMinWidth = 1380 + tableAttrColumns.length * 132;
 
   const handleTableAttrColumnsChange = useCallback((next) => {
     const cleaned = (Array.isArray(next) ? next : []).slice(0, MAX_ASSET_TABLE_ATTR_COLUMNS);
@@ -2002,6 +1976,7 @@ export default function Assets() {
         _idx: i + 1,
         _invLabel: inventoryStatusLabel(item.asset_inventory_status),
         _lastSeenTime: formatAssetLastSeenDisplay(item.lastseen ?? item.lastSeen),
+        _createdAt: formatDateTime(item.created_at),
       };
       tableAttrColumns.forEach((col, j) => {
         row[`_attrCol_${j}`] = getAssetAttrValueDisplay(item, col.name);
@@ -2019,6 +1994,7 @@ export default function Assets() {
     { header: 'Asset Type', key: 'asset_type_name' },
     { header: 'Location', key: 'location_name' },
     { header: 'Last Seen Time', key: '_lastSeenTime' },
+    { header: 'Created', key: '_createdAt' },
   ];
   const exportAttrColumns = tableAttrColumns.map((col, j) => ({ header: col.name, key: `_attrCol_${j}` }));
   const exportTailColumns = [{ header: 'Inv / Missing', key: '_invLabel' }];
@@ -2032,6 +2008,7 @@ export default function Assets() {
     { header: 'Asset Type', key: 'asset_type_name' },
     { header: 'Location', key: 'location_name' },
     { header: 'Last Seen Time', key: '_lastSeenTime' },
+    { header: 'Created', key: '_createdAt' },
     ...exportAttrColumns,
     { header: 'Inventory / Missing', key: '_invLabel' },
   ];
@@ -2044,6 +2021,7 @@ export default function Assets() {
       location_id: filterLocation || '',
       asset_type_id: filterType || '',
       ...(filterInventoryStatus ? { asset_inventory_status: filterInventoryStatus } : {}),
+      ...(filterRfidStatus ? { rfid_status: filterRfidStatus } : {}),
       sort: sortKey,
       sort_dir: sortDir,
       limit: EXPORT_PAGE_SIZE,
@@ -2070,7 +2048,7 @@ export default function Assets() {
       toastApiFailure(e, 'Export');
       return [];
     }
-  }, [search, filterLocation, filterType, filterInventoryStatus, sortKey, sortDir]);
+  }, [search, filterLocation, filterType, filterInventoryStatus, filterRfidStatus, sortKey, sortDir]);
 
   if (selected) {
     return (
@@ -2165,6 +2143,16 @@ export default function Assets() {
           <option value="in_inventory">Inventory</option>
           <option value="missing">Missing</option>
         </select>
+        <select
+          value={filterRfidStatus}
+          onChange={e => handleRfidStatusFilter(e.target.value)}
+          style={{ padding: '7px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13 }}
+          aria-label="Filter by RFID tag status"
+        >
+          <option value="">RFID status</option>
+          <option value="tagged">Tagged</option>
+          <option value="untagged">Untagged</option>
+        </select>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           <AssetTableAttrColumnToggle
             expanded={attrColumnsPanelOpen}
@@ -2237,6 +2225,7 @@ export default function Assets() {
                 <SortTh col="asset_type_name" label="Asset Type" className="assets-col-flex" />
                 <SortTh col="location_name" label="Location" className="assets-col-flex" />
                 <SortTh col="lastseen" label="Last Seen Time" className="assets-col-flex" />
+                <SortTh col="created_at" label="Created" className="assets-col-flex" />
                 {tableAttrColumns.map(col => (
                   <th key={col.name} className="assets-attr-th assets-col-flex" title={col.attr_type ? `${col.name} (${col.attr_type})` : col.name}>
                     {col.name}
@@ -2258,6 +2247,7 @@ export default function Assets() {
               {!loading && pagedItems.map((item, i) => {
                 const lastSeenRaw = item.lastseen ?? item.lastSeen;
                 const lastSeenDisp = formatAssetLastSeenDisplay(lastSeenRaw);
+                const createdDisp = formatDateTime(item.created_at);
                 const isMissingRow = String(item.asset_inventory_status || '').toLowerCase() === 'missing';
                 return (
                 <tr
@@ -2279,6 +2269,9 @@ export default function Assets() {
                   <td className="assets-col-flex" title={item.location_name || ''}>{item.location_name || '—'}</td>
                   <td className="assets-col-flex" style={{ fontSize: 12, color: '#475569' }} title={lastSeenDisp === '—' ? undefined : String(lastSeenRaw ?? '')}>
                     {lastSeenDisp}
+                  </td>
+                  <td className="assets-col-flex" style={{ fontSize: 12, color: '#475569' }} title={createdDisp === '—' ? undefined : createdDisp}>
+                    {createdDisp}
                   </td>
                   {tableAttrColumns.map(col => {
                     const cell = getAssetAttrValueDisplay(item, col.name);
@@ -2496,7 +2489,7 @@ function TagTypes({ tagTypes, onReload }) {
           {[
             { label: 'Tag Type', value: selected.name },
             { label: 'Description', value: selected.description || '—' },
-            { label: 'Created', value: new Date(selected.created_at).toLocaleString() },
+            { label: 'Created', value: formatDateTime(selected.created_at) },
           ].map(({ label, value }) => (
             <div key={label} style={{ display: 'flex', fontSize: 14, marginBottom: 14 }}>
               <span style={{ minWidth: 160, fontWeight: 500, color: '#555' }}>{label}</span>
@@ -2570,6 +2563,25 @@ function Vendors({ vendors, onReload }) {
   };
 
   const save = async () => {
+    if (!form.name?.trim()) {
+      showToast('Vendor name is required', 'error');
+      return;
+    }
+    const email = (form.email || '').trim();
+    const phone = (form.phone || '').trim();
+    const website = (form.website || '').trim();
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      showToast('Enter a valid email address', 'error');
+      return;
+    }
+    if (phone && !/^[+\d][\d\s().-]{5,24}$/.test(phone)) {
+      showToast('Enter a valid phone number', 'error');
+      return;
+    }
+    if (website && !/^(https?:\/\/)?([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(\/\S*)?$/.test(website)) {
+      showToast('Enter a valid website URL', 'error');
+      return;
+    }
     try {
       if (editing) { await updateVendor(editing, form); showToast('Vendor updated', 'success'); }
       else { await createVendor(form); showToast('Vendor added', 'success'); }
@@ -2649,7 +2661,7 @@ function Vendors({ vendors, onReload }) {
             { label: 'Phone',        value: selected.phone || '—' },
             { label: 'Website',      value: selected.website || '—' },
             { label: 'Description',  value: selected.description || '—' },
-            { label: 'Created',      value: new Date(selected.created_at).toLocaleString() },
+            { label: 'Created',      value: formatDateTime(selected.created_at) },
           ].map(({ label, value }) => (
             <div key={label} style={{ display: 'flex', fontSize: 14, marginBottom: 12 }}>
               <span style={{ minWidth: 160, fontWeight: 500, color: '#555' }}>{label}</span>

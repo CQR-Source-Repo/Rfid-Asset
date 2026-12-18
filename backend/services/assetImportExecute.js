@@ -1,6 +1,9 @@
 const {
   chunkArray,
   withTransaction,
+  parseListOptionValues,
+  mergeListOptionValues,
+  ensureAttributeListOptions,
 } = require('../lib/importHelpers');
 const {
   RFID_TAG_MOVEMENT_NOTE,
@@ -8,6 +11,7 @@ const {
   isValidRfidTag,
   shouldLogRfidTagMovement,
 } = require('../lib/rfidMovements');
+const { assertCanCreateAssets } = require('../lib/siteLicense');
 
 const ASSET_COLS =
   'asset_code, name, rfid_tag, tag_type_id, vendor_id, asset_type_id, current_location_id, status, description';
@@ -30,43 +34,119 @@ function getAttrId(attrState, typeId, attrName) {
   return hit ? hit.id : null;
 }
 
-function registerAttr(attrState, typeId, attrId, attrName) {
+function registerAttr(attrState, typeId, attrId, attrName, attrType) {
   if (!attrState.byType[typeId]) attrState.byType[typeId] = [];
-  if (!attrState.byType[typeId].some((a) => a.id === attrId)) {
-    attrState.byType[typeId].push({ id: attrId, name: attrName, asset_type_id: typeId });
+  const existing = attrState.byType[typeId].find((a) => a.id === attrId);
+  if (existing) {
+    if (attrType && !existing.attr_type) existing.attr_type = attrType;
+    return;
   }
+  attrState.byType[typeId].push({
+    id: attrId,
+    name: attrName,
+    asset_type_id: typeId,
+    attr_type: attrType || null,
+  });
+}
+
+function getAttrMeta(attrState, typeId, attrName) {
+  const list = attrState.byType[typeId] || [];
+  return list.find((a) => a.name.toLowerCase() === attrName.toLowerCase()) || null;
 }
 
 async function ensureMissingAttributes(conn, attrState, rows) {
   const pending = new Map();
+  const typeUpdates = []; // existing attrs whose import type should win (e.g. string → list)
+
   for (const row of rows) {
     const typeId = row._typeId;
     if (!typeId || !row.attributes) continue;
     for (const attrName of Object.keys(row.attributes)) {
       const key = `${typeId}:${attrName.toLowerCase()}`;
-      if (getAttrId(attrState, typeId, attrName) || pending.has(key)) continue;
       const attrType = (row.attrTypes && row.attrTypes[attrName]) || 'string';
+      const existingId = getAttrId(attrState, typeId, attrName);
+      if (existingId) {
+        const meta = getAttrMeta(attrState, typeId, attrName);
+        if (attrType === 'list' && meta?.attr_type && meta.attr_type !== 'list') {
+          typeUpdates.push({ id: existingId, attr_type: 'list' });
+          meta.attr_type = 'list';
+        }
+        continue;
+      }
+      if (pending.has(key)) continue;
       pending.set(key, { typeId, attrName, attrType });
     }
   }
-  if (!pending.size) return;
 
-  const entries = [...pending.values()];
-  for (const batch of chunkArray(entries, 100)) {
-    const placeholders = batch.map(() => '(?,?,?)').join(',');
-    const vals = batch.flatMap((e) => [e.typeId, e.attrName, e.attrType]);
-    await conn.query(
-      `INSERT IGNORE INTO asset_type_attributes (asset_type_id, name, attr_type) VALUES ${placeholders}`,
-      vals
+  if (typeUpdates.length) {
+    for (const batch of chunkArray(typeUpdates, 100)) {
+      const ids = batch.map((u) => u.id);
+      const whens = batch.map(() => 'WHEN ? THEN ?').join(' ');
+      const params = [];
+      batch.forEach((u) => params.push(u.id, u.attr_type));
+      params.push(...ids);
+      await conn.query(
+        `UPDATE asset_type_attributes
+         SET attr_type = CASE id ${whens} END
+         WHERE id IN (${ids.map(() => '?').join(',')})`,
+        params
+      );
+    }
+  }
+
+  if (pending.size) {
+    const entries = [...pending.values()];
+    for (const batch of chunkArray(entries, 100)) {
+      const placeholders = batch.map(() => '(?,?,?)').join(',');
+      const vals = batch.flatMap((e) => [e.typeId, e.attrName, e.attrType]);
+      await conn.query(
+        `INSERT IGNORE INTO asset_type_attributes (asset_type_id, name, attr_type) VALUES ${placeholders}`,
+        vals
+      );
+    }
+
+    const typeIds = [...new Set(entries.map((e) => e.typeId))];
+    const [fresh] = await conn.query(
+      `SELECT id, asset_type_id, name, attr_type FROM asset_type_attributes WHERE asset_type_id IN (${typeIds.map(() => '?').join(',')})`,
+      typeIds
+    );
+    fresh.forEach((a) =>
+      registerAttr(attrState, a.asset_type_id, a.id, a.name, a.attr_type)
     );
   }
 
-  const typeIds = [...new Set(entries.map((e) => e.typeId))];
-  const [fresh] = await conn.query(
-    `SELECT id, asset_type_id, name, attr_type FROM asset_type_attributes WHERE asset_type_id IN (${typeIds.map(() => '?').join(',')})`,
-    typeIds
-  );
-  fresh.forEach((a) => registerAttr(attrState, a.asset_type_id, a.id, a.name));
+  await ensureListOptionsFromImportRows(conn, attrState, rows);
+}
+
+/**
+ * For list-typed attributes, persist dropdown options from import cells.
+ * Cells may be a single choice ("yes") or a definition ("yes,no").
+ */
+async function ensureListOptionsFromImportRows(conn, attrState, rows) {
+  const optionsByAttrId = new Map();
+
+  for (const row of rows) {
+    const typeId = row._typeId;
+    if (!typeId || !row.attributes) continue;
+    for (const [attrName, attrVal] of Object.entries(row.attributes)) {
+      const meta = getAttrMeta(attrState, typeId, attrName);
+      const attrType =
+        meta?.attr_type || (row.attrTypes && row.attrTypes[attrName]) || null;
+      if (attrType !== 'list') continue;
+      const attrId = meta?.id || getAttrId(attrState, typeId, attrName);
+      if (!attrId) continue;
+      const cellOpts = parseListOptionValues(attrVal);
+      if (!cellOpts.length) continue;
+      optionsByAttrId.set(
+        attrId,
+        mergeListOptionValues(optionsByAttrId.get(attrId) || [], cellOpts)
+      );
+    }
+  }
+
+  for (const [attrId, options] of optionsByAttrId) {
+    await ensureAttributeListOptions(conn, attrId, options);
+  }
 }
 
 async function bulkUpsertAttributeValues(conn, pairs) {
@@ -88,9 +168,32 @@ function collectAttributePairs(rows, attrState, assetIdForRow) {
     const assetId = assetIdForRow(row);
     if (!assetId || !row.attributes || !row._typeId) continue;
     for (const [attrName, attrVal] of Object.entries(row.attributes)) {
-      if (attrVal === '' && attrVal !== 0) continue;
       const attrId = getAttrId(attrState, row._typeId, attrName);
-      if (attrId) pairs.push([assetId, attrId, attrVal]);
+      if (!attrId) continue;
+
+      const meta = getAttrMeta(attrState, row._typeId, attrName);
+      const attrType =
+        meta?.attr_type || (row.attrTypes && row.attrTypes[attrName]) || null;
+
+      if (attrType === 'list') {
+        const opts = parseListOptionValues(attrVal);
+        // "yes,no" → create dropdown options; still write a value row so the
+        // Attributes tab shows the field (empty until the user picks one).
+        if (opts.length > 1) {
+          pairs.push([assetId, attrId, '']);
+          continue;
+        }
+        if (opts.length === 1) {
+          pairs.push([assetId, attrId, opts[0]]);
+          continue;
+        }
+        // Empty list cell — still attach the attribute to the asset.
+        pairs.push([assetId, attrId, '']);
+        continue;
+      }
+
+      if (attrVal === '' && attrVal !== 0) continue;
+      pairs.push([assetId, attrId, attrVal]);
     }
   }
   return pairs;
@@ -222,16 +325,17 @@ async function executeAssetChunk(conn, rows, attrState) {
       const linked = await batchInsertAssets(conn, batch);
       inserted += linked.length;
       const idByAssetCode = new Map(linked.map(({ row, assetId }) => [row.asset_code, assetId]));
-      const placementMovements = [];
-      const rfidMovements = [];
+      // One history row per new asset: RFID tagged when a tag is present, else Imported.
+      // Writing both at the same second made Trace History show duplicate lines.
+      const movements = [];
       for (const { assetId, row } of linked) {
-        placementMovements.push([assetId, row._locationId, null, 'Imported']);
         if (isValidRfidTag(row.rfid_tag)) {
-          rfidMovements.push([assetId, row._locationId, row._locationId, RFID_TAG_MOVEMENT_NOTE]);
+          movements.push([assetId, row._locationId, row._locationId, RFID_TAG_MOVEMENT_NOTE]);
+        } else {
+          movements.push([assetId, row._locationId, null, 'Imported']);
         }
       }
-      await batchInsertMovements(conn, placementMovements);
-      await batchInsertMovements(conn, rfidMovements);
+      await batchInsertMovements(conn, movements);
       const attrPairs = collectAttributePairs(batch, attrState, (row) => idByAssetCode.get(row.asset_code));
       await bulkUpsertAttributeValues(conn, attrPairs);
     }
@@ -244,10 +348,28 @@ async function executeAssetChunk(conn, rows, attrState) {
  * Execute asset import in transactional chunks.
  */
 async function executeAssetsImport(db, rows) {
+  const insertCount = (rows || []).filter((r) => r && r._status === 'insert').length;
+  if (insertCount > 0) {
+    const licenseErr = await assertCanCreateAssets(insertCount);
+    if (licenseErr) {
+      const err = new Error(licenseErr.body.message);
+      err.status = licenseErr.status;
+      err.code = licenseErr.body.code;
+      err.body = licenseErr.body;
+      throw err;
+    }
+  }
+
   const [allTypeAttrs] = await db.query(
     'SELECT id, asset_type_id, name, attr_type FROM asset_type_attributes'
   );
   const attrState = buildAttrLookup(allTypeAttrs);
+  // Keep attr_type on lookup entries so list-option sync works for existing attrs.
+  allTypeAttrs.forEach((a) => {
+    const list = attrState.byType[a.asset_type_id] || [];
+    const hit = list.find((x) => x.id === a.id);
+    if (hit) hit.attr_type = a.attr_type;
+  });
 
   let inserted = 0;
   let updated = 0;

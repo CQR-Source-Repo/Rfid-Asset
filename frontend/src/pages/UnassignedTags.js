@@ -5,6 +5,7 @@ import {
 } from '../api';
 import { useToast } from '../Toast';
 import { toastApiFailure } from '../apiErrorHandling';
+import { formatDateTime } from '../utils/dateFormat';
 
 const PAGE_SIZES = [25, 50, 100, 500];
 
@@ -254,7 +255,7 @@ export default function UnassignedTags() {
                 <td style={{ color: row.notes ? '#374151' : '#aaa' }}>{row.notes || '—'}</td>
                 <td style={{ fontSize: 13, color: '#6b7280' }}>
                   {(row.last_seen_at || row.created_at)
-                    ? new Date(row.last_seen_at || row.created_at).toLocaleString()
+                    ? formatDateTime(row.last_seen_at || row.created_at)
                     : '—'}
                 </td>
                 <td style={{ whiteSpace: 'nowrap' }}>

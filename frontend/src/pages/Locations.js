@@ -10,6 +10,7 @@ import ImageUploadField from '../components/ImageUploadField';
 import ConfirmModal from '../components/ConfirmModal';
 import { resolveImageUrl } from '../utils/imageUrl';
 import { useAuth } from '../AuthContext';
+import { formatDateTime } from '../utils/dateFormat';
 
 function locationNodeMatches(node, q) {
   if (!q) return true;
@@ -228,7 +229,7 @@ function ManageLocations() {
     setConfirmDialog({
       title: 'Delete Location',
       message: `Are you sure you want to delete "${item?.name || 'this location'}"?`,
-      subMessage: 'All sub-locations under this location will also be deleted. This action cannot be undone.',
+      subMessage: 'All sub-locations under this location will also be deleted. Locations that still have assets cannot be deleted — move those assets first. This action cannot be undone.',
       confirmLabel: 'Delete',
       confirmStyle: 'danger',
       onConfirm: async () => {
@@ -453,9 +454,17 @@ function LocationTypes() {
   const openEdit = (item) => { setForm({ name: item.name, description: item.description || '' }); setEditing(item.id); setModal(true); };
 
   const save = async () => {
+    if (!form.name?.trim()) {
+      showToast('Location type name is required', 'error');
+      return;
+    }
+    const payload = {
+      name: form.name.trim(),
+      description: (form.description || '').trim() || null,
+    };
     try {
-      if (editing) { await updateLocationType(editing, form); showToast('Location type updated', 'success'); }
-      else { await createLocationType(form); showToast('Location type added', 'success'); }
+      if (editing) { await updateLocationType(editing, payload); showToast('Location type updated', 'success'); }
+      else { await createLocationType(payload); showToast('Location type added', 'success'); }
     } catch (e) {
       const msg = e.response?.data?.message || 'Save failed';
       showToast(msg, 'error');
@@ -473,7 +482,7 @@ function LocationTypes() {
     setConfirmDialog({
       title: 'Delete Location Type',
       message: `Are you sure you want to delete "${item?.name || 'this location type'}"?`,
-      subMessage: 'This action cannot be undone. Locations already using this type may need to be updated.',
+      subMessage: 'This action cannot be undone. Deletion is blocked if any locations still use this type.',
       confirmLabel: 'Delete',
       confirmStyle: 'danger',
       onConfirm: async () => {
@@ -571,7 +580,7 @@ function LocationTypes() {
             {[
               { label: 'Location Type', value: selected.name },
               { label: 'Description', value: selected.description || '—' },
-              { label: 'Created', value: new Date(selected.created_at).toLocaleString() },
+              { label: 'Created', value: formatDateTime(selected.created_at) },
             ].map(({ label, value }) => (
               <div key={label} style={{ display: 'flex', fontSize: 14, marginBottom: 14 }}>
                 <span style={{ minWidth: 160, fontWeight: 500, color: '#555' }}>{label}</span>
@@ -816,18 +825,30 @@ function ReorganizeLocations() {
 
 // ── Main Locations Page ────────────────────────────────────────
 export default function Locations() {
+  const { currentUser } = useAuth();
+  const isSuperAdmin = currentUser?.profile_type === 'super_admin';
   const [tab, setTab] = useState('manage');
+
+  // Keep Normal/Admin users on Manage if they somehow had Reorganize/Types selected.
+  useEffect(() => {
+    if (!isSuperAdmin && tab !== 'manage') setTab('manage');
+  }, [isSuperAdmin, tab]);
+
   return (
     <div>
       <div className="page-header"><h1>Locations</h1></div>
       <div className="detail-tabs" style={{ marginBottom: 20 }}>
         <button className={`tab-btn ${tab === 'manage' ? 'active' : ''}`} onClick={() => setTab('manage')}>Manage Location</button>
-        <button className={`tab-btn ${tab === 'types' ? 'active' : ''}`} onClick={() => setTab('types')}>Location Type</button>
-        <button className={`tab-btn ${tab === 'reorganize' ? 'active' : ''}`} onClick={() => setTab('reorganize')}>Reorganize</button>
+        {isSuperAdmin && (
+          <button className={`tab-btn ${tab === 'types' ? 'active' : ''}`} onClick={() => setTab('types')}>Location Type</button>
+        )}
+        {isSuperAdmin && (
+          <button className={`tab-btn ${tab === 'reorganize' ? 'active' : ''}`} onClick={() => setTab('reorganize')}>Reorganize</button>
+        )}
       </div>
       {tab === 'manage' && <ManageLocations />}
-      {tab === 'types' && <LocationTypes />}
-      {tab === 'reorganize' && <ReorganizeLocations />}
+      {isSuperAdmin && tab === 'types' && <LocationTypes />}
+      {isSuperAdmin && tab === 'reorganize' && <ReorganizeLocations />}
     </div>
   );
 }

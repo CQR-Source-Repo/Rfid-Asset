@@ -58,8 +58,23 @@ export function AuthProvider({ children }) {
     setCurrentUser(user);
   }, []);
 
+  /** Apply updated user + tokens after a self profile/role change. */
+  const applySessionUpdate = useCallback((user, accessToken, refreshToken) => {
+    if (user) {
+      updateStoredUser(user);
+      setCurrentUser(user);
+    }
+    if (accessToken || refreshToken) {
+      setAuthSession({
+        user: user || getStoredUser(),
+        accessToken: accessToken || undefined,
+        refreshToken: refreshToken || undefined,
+      });
+    }
+  }, []);
+
   return (
-    <AuthContext.Provider value={{ currentUser, login, logout }}>
+    <AuthContext.Provider value={{ currentUser, login, logout, applySessionUpdate }}>
       {children}
     </AuthContext.Provider>
   );

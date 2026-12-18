@@ -86,6 +86,8 @@ function serializeReader(row, antennas = []) {
     lastSeen: row.last_seen_iso || null,
     tagsReadCount: Number(row.tags_read_count || 0),
     error: row.last_error || null,
+    licenseIssuedAt: row.license_issued_at || null,
+    licensed: Boolean(row.license_issued_at),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     antennas: antennas.map(serializeAntenna),
@@ -157,6 +159,11 @@ async function parseReaderSaveBody(body, { isCreate }) {
   if (!ipAddress) return invalid('IP address is required.', 'ipAddress');
   if (name.length > 128) return invalid('Name is too long (max 128 characters).', 'name');
   if (ipAddress.length > 64) return invalid('IP address is too long (max 64 characters).', 'ipAddress');
+  // IPv4 octets must be 0–255 (W-FXR-005)
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ipAddress);
+  if (!ipv4 || ipv4.slice(1).some((octet) => Number(octet) > 255)) {
+    return invalid('Enter a valid IPv4 address (each octet 0–255).', 'ipAddress');
+  }
 
   const readerTypeRaw = pick(body, 'readerType', 'reader_type');
   const readerType = readerTypeRaw != null ? String(readerTypeRaw).trim() : (isCreate ? '' : undefined);
@@ -185,6 +192,10 @@ async function parseReaderSaveBody(body, { isCreate }) {
   if (txPower !== undefined && !Number.isInteger(txPower)) {
     return invalid('TX power must be an integer.', 'txPower');
   }
+  // Typical UHF reader range (W-FXR-007)
+  if (txPower !== undefined && (txPower < 0 || txPower > 30)) {
+    return invalid('TX power must be between 0 and 30 dBm.', 'txPower');
+  }
 
   const numbers = {};
   for (const [camel, snake, def, label] of [
@@ -206,8 +217,14 @@ async function parseReaderSaveBody(body, { isCreate }) {
     for (const a of antennas) {
       if (!a || typeof a !== 'object') return invalid('Each antenna must be an object.', 'antennas');
       const tx = pick(a, 'txPower', 'tx_power');
-      if (tx !== undefined && !Number.isInteger(toInt(tx, 0))) {
-        return invalid('Antenna txPower must be an integer.', 'antennas');
+      if (tx !== undefined) {
+        const txVal = toInt(tx, 0);
+        if (!Number.isInteger(txVal)) {
+          return invalid('Antenna txPower must be an integer.', 'antennas');
+        }
+        if (txVal < 0 || txVal > 30) {
+          return invalid('Antenna TX power must be between 0 and 30 dBm.', 'antennas');
+        }
       }
       const rx = pick(a, 'rxSensitivity', 'rx_sensitivity');
       if (rx !== undefined && !Number.isInteger(toInt(rx, 0))) {

@@ -144,6 +144,23 @@ async function expandWithSubLocations(ids) {
   return [...result];
 }
 
+/** Include selected asset types plus all descendant types (same idea as locations). */
+async function expandWithSubAssetTypes(ids) {
+  if (!ids || !ids.length) return ids;
+  const [all] = await db.query('SELECT id, parent_id FROM asset_types');
+  const result = new Set(ids.map(Number).filter((n) => Number.isFinite(n)));
+  const addChildren = (pid) => {
+    all.filter((t) => t.parent_id === pid).forEach((t) => {
+      if (!result.has(t.id)) {
+        result.add(t.id);
+        addChildren(t.id);
+      }
+    });
+  };
+  [...result].forEach((id) => addChildren(id));
+  return [...result];
+}
+
 /**
  * SQL conditions on an assets row alias (default `a`).
  * @param {{ locationIds?: number[]|null, typeIds?: number[]|null, attrFilters?: object[]|null, alias?: string, skip?: Set<string> }} scope
@@ -180,6 +197,7 @@ module.exports = {
   groupAttrFilters,
   buildAttrFilterConditions,
   expandWithSubLocations,
+  expandWithSubAssetTypes,
   buildAssetWhereClause,
   getPrivilegedAttributeNameSet,
   filterAttributesByPrivilege,

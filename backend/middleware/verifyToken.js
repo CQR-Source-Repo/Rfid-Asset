@@ -16,6 +16,7 @@ function extractBearerToken(req) {
  * Verify JWT access token and attach decoded user to req.user.
  * - 401: missing token
  * - 403: invalid or expired token
+ * Web force-login bumps users.web_sessions_revoked_at so older web access JWTs die immediately.
  */
 async function verifyToken(req, res, next) {
   const token = extractBearerToken(req);
@@ -29,7 +30,16 @@ async function verifyToken(req, res, next) {
 
   try {
     const decoded = verifyAccessToken(token);
-    const [rows] = await db.query('SELECT id FROM users WHERE id = ? LIMIT 1', [decoded.id]);
+    let rows;
+    try {
+      [rows] = await db.query(
+        'SELECT id, web_sessions_revoked_at FROM users WHERE id = ? LIMIT 1',
+        [decoded.id]
+      );
+    } catch (err) {
+      if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+      [rows] = await db.query('SELECT id FROM users WHERE id = ? LIMIT 1', [decoded.id]);
+    }
     if (!rows.length) {
       return res.status(403).json({
         status: false,
@@ -37,6 +47,20 @@ async function verifyToken(req, res, next) {
         code: 'USER_NOT_FOUND',
       });
     }
+
+    const revokedAt = rows[0].web_sessions_revoked_at;
+    // Only web tokens (no deviceId) are killed by force-login on another PC.
+    if (!decoded.deviceId && revokedAt && decoded.iat) {
+      const revokedMs = new Date(revokedAt).getTime();
+      if (Number.isFinite(revokedMs) && decoded.iat * 1000 < revokedMs) {
+        return res.status(403).json({
+          status: false,
+          message: 'Session was signed out because you logged in elsewhere',
+          code: 'SESSION_REVOKED',
+        });
+      }
+    }
+
     req.user = {
       id: decoded.id,
       username: decoded.username,

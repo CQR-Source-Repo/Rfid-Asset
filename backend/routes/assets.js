@@ -2,7 +2,8 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const { runRules } = require('../ruleEngine');
-const { shouldLogRfidTagMovement, insertRfidTagMovement } = require('../lib/rfidMovements');
+const { shouldLogRfidTagMovement, insertRfidTagMovement, validateOptionalRfidTag } = require('../lib/rfidMovements');
+const { assertCanCreateAssets } = require('../lib/siteLicense');
 const audit = require('../audit');
 const resourceImages = require('../controllers/resourceImages');
 const { uploadImageMiddleware, handleMulterImageError } = require('../helper/upload');
@@ -80,7 +81,10 @@ function parseSinceQuery(since) {
 
 router.get('/', async (req, res, next) => {
   try {
-  const { user_id, search, location_id, asset_type_id, page, limit, since, asset_inventory_status, sort: sortField, sort_dir } = req.query;
+  const {
+    user_id, search, location_id, asset_type_id, page, limit, since,
+    asset_inventory_status, rfid_status, sort: sortField, sort_dir,
+  } = req.query;
 
   // Pagination only applies when both page and limit are explicitly provided
   const paginate = page !== undefined && limit !== undefined;
@@ -149,6 +153,15 @@ router.get('/', async (req, res, next) => {
     });
     conditions.push('a.asset_inventory_status = ?');
     params.push(st);
+  }
+
+  const rfidStatus = String(rfid_status || '').trim().toLowerCase();
+  if (rfidStatus === 'tagged') {
+    conditions.push("(a.rfid_tag IS NOT NULL AND TRIM(a.rfid_tag) <> '')");
+  } else if (rfidStatus === 'untagged') {
+    conditions.push("(a.rfid_tag IS NULL OR TRIM(a.rfid_tag) = '')");
+  } else if (rfidStatus) {
+    return res.status(400).json({ message: 'rfid_status must be tagged or untagged' });
   }
 
   // Search across asset ID / serial, name, rfid, tag type, asset type name, location name, attribute values
@@ -320,15 +333,34 @@ router.get('/:id/attributes', async (req, res, next) => {
   const scopeErr = await assertAssetInScope(req.authz, res, id);
   if (scopeErr) return scopeErr;
 
-  const [rows] = await db.query(`
-    SELECT aav.*, ata.name, ata.attr_type
-    FROM asset_attribute_values aav
-    JOIN asset_type_attributes ata ON aav.attribute_id = ata.id
-    WHERE aav.asset_id = ?
-  `, [id]);
+  // All attributes for the asset's type (left-join values) so list attrs created
+  // during import still appear even before a selection is saved.
+  const [rows] = await db.query(
+    `
+    SELECT
+      ata.id AS attribute_id,
+      a.id AS asset_id,
+      aav.id,
+      aav.value,
+      aav.updated_at,
+      ata.name,
+      ata.attr_type,
+      ata.default_value
+    FROM assets a
+    INNER JOIN asset_type_attributes ata ON ata.asset_type_id = a.asset_type_id
+    LEFT JOIN asset_attribute_values aav
+      ON aav.attribute_id = ata.id AND aav.asset_id = a.id
+    WHERE a.id = ?
+    ORDER BY ata.sort_order, ata.id
+  `,
+    [id]
+  );
 
   // Attach list options
   for (const row of rows) {
+    if (row.value == null && row.default_value != null) {
+      row.value = row.default_value;
+    }
     if (row.attr_type === 'list') {
       const [opts] = await db.query(
         'SELECT * FROM attribute_list_options WHERE attribute_id = ? ORDER BY sort_order',
@@ -388,6 +420,7 @@ router.post('/', requireModify('asset'), optionalImageUpload('assets'), async (r
   const invStatus = normalizeAssetInventoryStatus(asset_inventory_status, 'in_inventory');
   if (asset_inventory_status !== undefined && asset_inventory_status !== null && asset_inventory_status !== '' && !invStatus)
     errors.push(`asset_inventory_status must be one of: ${ASSET_INVENTORY_STATUSES.join(', ')}`);
+  validateOptionalRfidTag(rfid_tag, errors);
   if (errors.length) {
     if (req.file?.path) {
       try { await require('fs').promises.unlink(req.file.path); } catch {}
@@ -413,6 +446,12 @@ router.post('/', requireModify('asset'), optionalImageUpload('assets'), async (r
   let assetId;
   try {
     assetId = await withTransaction(db, async (conn) => {
+      const licenseErr = await assertCanCreateAssets(1, conn);
+      if (licenseErr) {
+        const e = new Error(licenseErr.body?.message || 'Asset license limit');
+        e.licenseErr = licenseErr;
+        throw e;
+      }
       const [result] = await conn.query(
         `INSERT INTO assets (asset_code, rfid_tag, tag_type_id, vendor_id, name, asset_type_id,
           current_location_id, status, description, asset_inventory_status, image_url, is_custom_image)
@@ -437,13 +476,14 @@ router.post('/', requireModify('asset'), optionalImageUpload('assets'), async (r
         }
       }
 
-      await conn.query(
-        'INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes) VALUES (?, NULL, ?, ?)',
-        [id, locationId, 'Initial placement']
-      );
-
+      // Single history row on create: RFID tagged when a tag is set, else Initial placement.
       if (shouldLogRfidTagMovement(null, rfid_tag)) {
         await insertRfidTagMovement(conn, id, locationId);
+      } else {
+        await conn.query(
+          'INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes) VALUES (?, NULL, ?, ?)',
+          [id, locationId, 'Initial placement']
+        );
       }
 
       await consumeUnassignedTag(rfid_tag, conn);
@@ -453,6 +493,9 @@ router.post('/', requireModify('asset'), optionalImageUpload('assets'), async (r
   } catch (txErr) {
     if (req.file?.path) {
       try { await fs.unlink(req.file.path); } catch {}
+    }
+    if (txErr.licenseErr) {
+      return res.status(txErr.licenseErr.status).json(txErr.licenseErr.body);
     }
     throw txErr;
   }
@@ -490,6 +533,7 @@ router.put('/:id', requireModify('asset'), optionalImageUpload('assets'), async 
     const st = normalizeAssetInventoryStatus(asset_inventory_status, 'in_inventory');
     if (!st) editErrors.push(`asset_inventory_status must be one of: ${ASSET_INVENTORY_STATUSES.join(', ')}`);
   }
+  validateOptionalRfidTag(rfid_tag, editErrors);
   if (editErrors.length) return res.status(400).json({ message: editErrors.join('; ') });
 
   const [existing] = await db.query(

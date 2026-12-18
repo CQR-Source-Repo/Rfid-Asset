@@ -577,9 +577,27 @@ export default function AssetTypes() {
     setModal(true);
   };
 
+  /** Exclude self and all descendants so parent cannot form a loop (W-ATY-012). */
+  const descendantIdsOf = useMemo(() => {
+    if (!editing) return new Set();
+    const kids = new Set();
+    const walk = (pid) => {
+      for (const t of items) {
+        if (Number(t.parent_id) === Number(pid) && !kids.has(t.id)) {
+          kids.add(t.id);
+          walk(t.id);
+        }
+      }
+    };
+    walk(editing);
+    return kids;
+  }, [editing, items]);
+
   /** "+ Add sub-type": only the chosen type and the types above it (top level first). */
   const parentTypeOptions = useMemo(() => {
-    if (!addSubOf) return items.filter(t => t.id !== editing);
+    if (!addSubOf) {
+      return items.filter((t) => t.id !== editing && !descendantIdsOf.has(t.id));
+    }
     const byId = new Map(items.map(t => [t.id, t]));
     const chain = [];
     const seen = new Set();
@@ -588,7 +606,7 @@ export default function AssetTypes() {
       chain.unshift(cur);
     }
     return chain;
-  }, [addSubOf, items, editing]);
+  }, [addSubOf, items, editing, descendantIdsOf]);
 
   const editingItem = editing ? items.find(t => t.id === editing) : null;
   const typePreviewUrl = editingItem?.image_url ? resolveImageUrl(editingItem.image_url) : null;
@@ -598,11 +616,17 @@ export default function AssetTypes() {
       showToast('Name is required', 'error');
       return;
     }
-    const attrs = editing ? [] : (form.attributes || []).filter(
-      a => a.name.trim() || a.list_options.length || String(a.default_value ?? '').trim()
+    const rawAttrs = editing ? [] : (form.attributes || []);
+    // Any added attribute row must have a name — do not silently drop empty ones (W-ATY-006)
+    if (rawAttrs.some((a) => !String(a.name || '').trim())) {
+      showToast('Attribute name is required', 'error');
+      return;
+    }
+    const attrs = rawAttrs.filter(
+      (a) => a.name.trim() || a.list_options.length || String(a.default_value ?? '').trim()
     );
     if (attrs.some(a => !a.name.trim())) {
-      showToast('Each attribute needs a name', 'error');
+      showToast('Attribute name is required', 'error');
       return;
     }
     if (attrs.some(a => a.attr_type === 'list' && !a.list_options.length)) {

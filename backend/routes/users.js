@@ -4,9 +4,41 @@ const db       = require('../db');
 const bcrypt   = require('bcryptjs');
 const audit    = require('../audit');
 const refreshTokenService = require('../services/refreshTokenService');
+const {
+  generateAccessToken,
+  generateRefreshToken,
+  getRefreshTokenExpiryDate,
+} = require('../helpers/jwt');
 
 const { requireUserAdmin } = require('../middleware/requireAuthz');
 const { validateAndNormalizeAssetPrivileges } = require('../lib/assetPrivilegeValidation');
+const { validatePasswordStrength } = require('../lib/passwordPolicy');
+
+function asBool(v) {
+  return v === 1 || v === true || v === '1';
+}
+
+/** Match /auth/me / login user shape so the client can refresh session after role change. */
+function toAuthUser(user) {
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    profile_type: user.profile_type,
+    location_privileges: user.location_privileges,
+    location_can_modify: asBool(user.location_can_modify),
+    location_can_delete: asBool(user.location_can_delete),
+    location_type_privileges: user.location_type_privileges,
+    location_type_can_modify: asBool(user.location_type_can_modify),
+    location_type_can_delete: asBool(user.location_type_can_delete),
+    asset_type_privileges: user.asset_type_privileges,
+    asset_type_can_modify: asBool(user.asset_type_can_modify),
+    asset_type_can_delete: asBool(user.asset_type_can_delete),
+    asset_privileges: user.asset_privileges,
+    asset_can_modify: asBool(user.asset_can_modify),
+    asset_can_delete: asBool(user.asset_can_delete),
+  };
+}
 
 async function assetPrivilegesToJson(raw) {
   const result = await validateAndNormalizeAssetPrivileges(raw);
@@ -15,25 +47,26 @@ async function assetPrivilegesToJson(raw) {
 }
 
 const SELECT_COLS = `
-  id, username, email, profile_type,
-  location_privileges, location_can_modify, location_can_delete,
-  location_type_privileges, location_type_can_modify, location_type_can_delete,
-  asset_type_privileges, asset_type_can_modify, asset_type_can_delete,
-  asset_privileges, asset_can_modify, asset_can_delete,
-  created_at
+  u.id, u.username, u.email, u.profile_type,
+  u.location_privileges, u.location_can_modify, u.location_can_delete,
+  u.location_type_privileges, u.location_type_can_modify, u.location_type_can_delete,
+  u.asset_type_privileges, u.asset_type_can_modify, u.asset_type_can_delete,
+  u.asset_privileges, u.asset_can_modify, u.asset_can_delete,
+  u.created_at,
+  (SELECT MAX(ll.logged_in_at) FROM login_logs ll WHERE ll.user_id = u.id) AS last_logged_at
 `;
 
 // router.use(requireUserAdmin);
 
 // GET all users
 router.get('/', async (req, res) => {
-  const [rows] = await db.query(`SELECT ${SELECT_COLS} FROM users ORDER BY username`);
+  const [rows] = await db.query(`SELECT ${SELECT_COLS} FROM users u ORDER BY u.username`);
   res.json(rows);
 });
 
 // GET single user
 router.get('/:id', async (req, res) => {
-  const [rows] = await db.query(`SELECT ${SELECT_COLS} FROM users WHERE id = ?`, [req.params.id]);
+  const [rows] = await db.query(`SELECT ${SELECT_COLS} FROM users u WHERE u.id = ?`, [req.params.id]);
   if (!rows.length) return res.status(404).json({ message: 'Not found' });
   res.json(rows[0]);
 });
@@ -50,6 +83,10 @@ router.post('/', async (req, res) => {
 
   if (!username || !password)
     return res.status(400).json({ status: false, message: 'Username and password are required' });
+
+  const passwordErr = validatePasswordStrength(password);
+  if (passwordErr)
+    return res.status(400).json({ status: false, message: passwordErr });
 
   // Email validation
   if (!email || !email.toString().trim())
@@ -117,6 +154,12 @@ router.put('/:id', async (req, res) => {
   if (!emailRegex.test(email.toString().trim()))
     return res.status(400).json({ status: false, message: 'Invalid email address' });
 
+  if (password) {
+    const passwordErr = validatePasswordStrength(password);
+    if (passwordErr)
+      return res.status(400).json({ status: false, message: passwordErr });
+  }
+
   const assetPrivResolved = await assetPrivilegesToJson(asset_privileges);
   if (!assetPrivResolved.ok) {
     return res.status(400).json({ status: false, message: assetPrivResolved.message });
@@ -138,24 +181,88 @@ router.put('/:id', async (req, res) => {
   ];
 
   try {
+    const userId = Number(req.params.id);
+    const [[before]] = await db.query(
+      'SELECT profile_type FROM users WHERE id = ? LIMIT 1',
+      [userId]
+    );
+    if (!before) {
+      return res.status(404).json({ status: false, message: 'User not found' });
+    }
+
+    const isSelf = Number(req.user?.id) === userId;
+    // Do not allow lowering / changing your own role from this form (W-USR-019)
+    if (isSelf && String(before.profile_type || '') !== String(profile_type || '')) {
+      return res.status(400).json({
+        status: false,
+        message: 'You cannot change your own profile type. Ask another Super Administrator.',
+      });
+    }
+
     if (password) {
       const password_hash = await bcrypt.hash(password, 10);
       await db.query(
         `UPDATE users SET username=?, email=?, password_hash=?, profile_type=?,
           ${privCols.map(([c]) => `${c}=?`).join(', ')}
          WHERE id=?`,
-        [username, email || null, password_hash, profile_type, ...privCols.map(([, v]) => v), req.params.id]
+        [username, email || null, password_hash, profile_type, ...privCols.map(([, v]) => v), userId]
       );
     } else {
       await db.query(
         `UPDATE users SET username=?, email=?, profile_type=?,
           ${privCols.map(([c]) => `${c}=?`).join(', ')}
          WHERE id=?`,
-        [username, email || null, profile_type, ...privCols.map(([, v]) => v), req.params.id]
+        [username, email || null, profile_type, ...privCols.map(([, v]) => v), userId]
       );
     }
-    await audit.log('User', 'Modified', `User "${username}" was updated`, req.auditUser, req.auditUserId);
-    res.json({ message: 'Updated' });
+
+    const roleChanged = String(before.profile_type || '') !== String(profile_type || '');
+    // Role / privilege changes must invalidate JWTs that still carry the old profile_type.
+    if (roleChanged) {
+      await refreshTokenService.revokeAllForUser(userId);
+    }
+
+    await audit.log(
+      'User',
+      'Modified',
+      roleChanged
+        ? `User "${username}" was updated (role ${before.profile_type} → ${profile_type})`
+        : `User "${username}" was updated`,
+      req.auditUser,
+      req.auditUserId
+    );
+
+    const [freshRows] = await db.query(
+      `SELECT id, username, email, profile_type,
+        location_privileges, location_can_modify, location_can_delete,
+        location_type_privileges, location_type_can_modify, location_type_can_delete,
+        asset_type_privileges, asset_type_can_modify, asset_type_can_delete,
+        asset_privileges, asset_can_modify, asset_can_delete
+       FROM users WHERE id = ? LIMIT 1`,
+      [userId]
+    );
+    const freshUser = freshRows[0] ? toAuthUser(freshRows[0]) : null;
+
+    const payload = {
+      message: 'Updated',
+      roleChanged,
+      user: freshUser,
+    };
+
+    // Keep the editor signed in with a fresh token that matches the new role.
+    if (isSelf && roleChanged && freshRows[0]) {
+      const accessToken = generateAccessToken(freshRows[0]);
+      const refreshToken = generateRefreshToken(freshRows[0]);
+      const expiresAt = getRefreshTokenExpiryDate();
+      await refreshTokenService.saveRefreshToken(userId, refreshToken, expiresAt, { deviceId: null });
+      payload.accessToken = accessToken;
+      payload.refreshToken = refreshToken;
+      payload.mustRefreshSession = true;
+    } else if (roleChanged && !isSelf) {
+      payload.sessionsRevoked = true;
+    }
+
+    res.json(payload);
   } catch (e) {
     if (e.code === 'ER_DUP_ENTRY') {
       return res.status(400).json({ status: false, message: 'Username or email already exists' });
@@ -170,6 +277,11 @@ router.delete('/bulk', async (req, res, next) => {
     const { ids } = req.body;
     if (!Array.isArray(ids) || !ids.length)
       return res.status(400).json({ message: 'ids array is required' });
+
+    const selfId = Number(req.user?.id);
+    if (ids.some((id) => Number(id) === selfId)) {
+      return res.status(400).json({ message: 'You cannot delete your own account' });
+    }
 
     const placeholders = ids.map(() => '?').join(',');
     const [rows] = await db.query(`SELECT username FROM users WHERE id IN (${placeholders})`, ids);
@@ -187,6 +299,9 @@ router.delete('/bulk', async (req, res, next) => {
 
 // DELETE user
 router.delete('/:id', async (req, res) => {
+  if (Number(req.user?.id) === Number(req.params.id)) {
+    return res.status(400).json({ message: 'You cannot delete your own account' });
+  }
   const [rows] = await db.query('SELECT username FROM users WHERE id=?', [req.params.id]);
   await refreshTokenService.revokeAllForUser(req.params.id);
   await db.query('DELETE FROM users WHERE id = ?', [req.params.id]);

@@ -7,30 +7,49 @@ const { attachAssetAttributeValues } = require('../services/assetQueryService');
 const { lastSeenSql } = require('../lib/assetLastSeen');
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_TIME = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/;
+
+/**
+ * Normalize to `YYYY-MM-DD HH:MM:SS`.
+ * Date-only → start of day (or end of day when endOfDayIfDateOnly).
+ */
+function parseDateTimeBound(raw, { endOfDayIfDateOnly = false } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  let s = String(raw).trim().replace('T', ' ');
+  if (DATE_ONLY.test(s)) {
+    return endOfDayIfDateOnly ? `${s} 23:59:59` : `${s} 00:00:00`;
+  }
+  if (DATE_TIME.test(s)) {
+    if (s.length === 16) s = `${s}:00`; // YYYY-MM-DD HH:MM
+    return s;
+  }
+  return null;
+}
 
 /**
  * @returns {{ ok: true, fromDate: string, toDate: string } | { ok: false, message: string }}
+ * fromDate/toDate are `YYYY-MM-DD HH:MM:SS` (date-only inputs expand to day bounds).
  */
 function parseReportRange(query) {
   const fromRaw = query.from ?? query.start_date ?? query.start;
   const toRaw = query.to ?? query.end_date ?? query.end;
-  const defaultTo = new Date().toISOString().split('T')[0];
-  const defaultFrom = new Date(Date.now() - 90 * 86400000).toISOString().split('T')[0];
+  const defaultTo = new Date();
+  defaultTo.setHours(23, 59, 59, 0);
+  const defaultFrom = new Date(Date.now() - 90 * 86400000);
+  defaultFrom.setHours(0, 0, 0, 0);
 
-  const fromStr = String(fromRaw || defaultFrom).trim().split('T')[0];
-  const toStr = String(toRaw || defaultTo).trim().split('T')[0];
+  const pad = (n) => String(n).padStart(2, '0');
+  const fmt = (d) =>
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 
-  if (!DATE_ONLY.test(fromStr)) return { ok: false, message: 'from must be YYYY-MM-DD' };
-  if (!DATE_ONLY.test(toStr)) return { ok: false, message: 'to must be YYYY-MM-DD' };
+  const fromDate = parseDateTimeBound(fromRaw || fmt(defaultFrom), { endOfDayIfDateOnly: false });
+  const toDate = parseDateTimeBound(toRaw || fmt(defaultTo), { endOfDayIfDateOnly: true });
 
-  const dFrom = new Date(`${fromStr}T12:00:00Z`);
-  const dTo = new Date(`${toStr}T12:00:00Z`);
-  if (Number.isNaN(dFrom.getTime()) || Number.isNaN(dTo.getTime())) {
-    return { ok: false, message: 'Invalid from or to date' };
-  }
-  if (fromStr > toStr) return { ok: false, message: 'from must be on or before to' };
+  if (!fromDate) return { ok: false, message: 'from must be YYYY-MM-DD or YYYY-MM-DD HH:MM:SS' };
+  if (!toDate) return { ok: false, message: 'to must be YYYY-MM-DD or YYYY-MM-DD HH:MM:SS' };
+  if (fromDate > toDate) return { ok: false, message: 'from must be on or before to' };
 
-  return { ok: true, fromDate: fromStr, toDate: toStr };
+  return { ok: true, fromDate, toDate };
 }
 
 function formatDate(value) {
@@ -115,7 +134,7 @@ router.get('/inventory-missing', async (req, res) => {
     LEFT JOIN locations l ON a.current_location_id = l.id
     LEFT JOIN movement_history mh ON mh.asset_id = a.id
       AND mh.moved_at >= ?
-      AND mh.moved_at < DATE_ADD(?, INTERVAL 1 DAY)
+      AND mh.moved_at <= ?
     ${totalScope.sql}
     GROUP BY a.id, at.name, l.name, a.asset_inventory_status
     ORDER BY report_status ASC, a.id DESC`,
@@ -183,14 +202,14 @@ router.get('/assets-by-type', async (req, res) => {
     FROM asset_types at
     LEFT JOIN assets a ON a.asset_type_id = at.id
       AND a.created_at >= ?
-      AND a.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+      AND a.created_at <= ?
     GROUP BY at.id
     ORDER BY count DESC
   `,
     [fromDate, toDate]
   );
 
-  const createdClause = ' a.created_at >= ? AND a.created_at < DATE_ADD(?, INTERVAL 1 DAY) ';
+  const createdClause = ' a.created_at >= ? AND a.created_at <= ? ';
   const [assetRows] = await db.query(
     `${sqlReportAssetsSelect()}
      ${sqlReportAssetsFrom()}
@@ -219,7 +238,7 @@ router.get('/assets-by-location', async (req, res) => {
     FROM locations l
     LEFT JOIN assets a ON a.current_location_id = l.id
       AND a.created_at >= ?
-      AND a.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+      AND a.created_at <= ?
     GROUP BY l.id
     ORDER BY count DESC
     LIMIT 10
@@ -227,7 +246,7 @@ router.get('/assets-by-location', async (req, res) => {
     [fromDate, toDate]
   );
 
-  const createdClause = ' a.created_at >= ? AND a.created_at < DATE_ADD(?, INTERVAL 1 DAY) ';
+  const createdClause = ' a.created_at >= ? AND a.created_at <= ? ';
   const [assetRows] = await db.query(
     `${sqlReportAssetsSelect()}
      ${sqlReportAssetsFrom()}
@@ -250,20 +269,29 @@ router.get('/tagging-progress', async (req, res) => {
   if (!range.ok) return res.status(400).json({ message: range.message });
   const { fromDate, toDate } = range;
 
+  const scope = scopeAssetWhere(
+    req.authz,
+    'a',
+    [
+      'mh.notes = ?',
+      "a.rfid_tag IS NOT NULL AND TRIM(a.rfid_tag) != ''",
+      'CHAR_LENGTH(TRIM(a.rfid_tag)) = 24',
+      'mh.moved_at >= ?',
+      'mh.moved_at <= ?',
+    ],
+    [RFID_TAG_MOVEMENT_NOTE, fromDate, toDate]
+  );
+
   const [rows] = await db.query(
     `
     SELECT DATE(mh.moved_at) AS date, COUNT(DISTINCT mh.asset_id) AS count
     FROM movement_history mh
     INNER JOIN assets a ON a.id = mh.asset_id
-    WHERE mh.notes = ?
-      AND a.rfid_tag IS NOT NULL AND TRIM(a.rfid_tag) != ''
-      AND CHAR_LENGTH(TRIM(a.rfid_tag)) = 24
-      AND mh.moved_at >= ?
-      AND mh.moved_at < DATE_ADD(?, INTERVAL 1 DAY)
+    ${scope.sql}
     GROUP BY DATE(mh.moved_at)
     ORDER BY date ASC
   `,
-    [RFID_TAG_MOVEMENT_NOTE, fromDate, toDate]
+    scope.params
   );
 
   let cumulative = 0;
@@ -310,7 +338,7 @@ router.get('/missing-by-location', async (req, res) => {
     JOIN locations l ON a.current_location_id = l.id
     WHERE a.asset_inventory_status = 'missing'
       AND a.created_at >= ?
-      AND a.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+      AND a.created_at <= ?
     GROUP BY l.id
     ORDER BY missing_count DESC
     LIMIT 10
@@ -320,7 +348,7 @@ router.get('/missing-by-location', async (req, res) => {
 
   const baseWhere = `
     a.asset_inventory_status = 'missing'
-    AND a.created_at >= ? AND a.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+    AND a.created_at >= ? AND a.created_at <= ?
   `;
   const [assetRows] = await db.query(
     `${sqlReportAssetsSelect()}
@@ -350,7 +378,7 @@ router.get('/most-active-users', async (req, res) => {
     FROM users u
     LEFT JOIN login_logs l ON l.user_id = u.id
       AND l.logged_in_at >= ?
-      AND l.logged_in_at < DATE_ADD(?, INTERVAL 1 DAY)
+      AND l.logged_in_at <= ?
     GROUP BY u.id
     ORDER BY login_count DESC
     LIMIT 10
@@ -390,6 +418,7 @@ const OVERALL_SORT_MAP = {
 const OVERALL_PRESETS = {
   missing: "a.asset_inventory_status = 'missing'",
   not_seen_30: `(${OVERALL_LAST_SEEN} IS NULL OR ${OVERALL_LAST_SEEN} < DATE_SUB(NOW(), INTERVAL 30 DAY))`,
+  tagged: "(a.rfid_tag IS NOT NULL AND TRIM(a.rfid_tag) <> '')",
   untagged: "(a.rfid_tag IS NULL OR TRIM(a.rfid_tag) = '')",
   this_month: "a.created_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')",
 };
@@ -420,8 +449,13 @@ function toFiniteNumber(v) {
 
 function toDateOnly(v) {
   if (isBlank(v)) return null;
-  const s = String(v).trim().split('T')[0];
+  const s = String(v).trim().split(/[ T]/)[0];
   return DATE_ONLY.test(s) ? s : null;
+}
+
+/** Overall report From/To: date or datetime → `YYYY-MM-DD HH:MM:SS`. */
+function toDateTimeBound(v, { endOfDayIfDateOnly = false } = {}) {
+  return parseDateTimeBound(v, { endOfDayIfDateOnly });
 }
 
 /**
@@ -506,13 +540,13 @@ function buildOverallConditions(body) {
   const dateField = String(body.date_field || 'created');
   const dateCol = OVERALL_DATE_FIELDS[dateField];
   if (!dateCol) return { ok: false, message: 'date_field must be created, updated or lastseen' };
-  const from = isBlank(body.from) ? null : toDateOnly(body.from);
-  const to = isBlank(body.to) ? null : toDateOnly(body.to);
-  if (!isBlank(body.from) && !from) return { ok: false, message: 'from must be YYYY-MM-DD' };
-  if (!isBlank(body.to) && !to) return { ok: false, message: 'to must be YYYY-MM-DD' };
+  const from = isBlank(body.from) ? null : toDateTimeBound(body.from, { endOfDayIfDateOnly: false });
+  const to = isBlank(body.to) ? null : toDateTimeBound(body.to, { endOfDayIfDateOnly: true });
+  if (!isBlank(body.from) && !from) return { ok: false, message: 'from must be YYYY-MM-DD or YYYY-MM-DD HH:MM:SS' };
+  if (!isBlank(body.to) && !to) return { ok: false, message: 'to must be YYYY-MM-DD or YYYY-MM-DD HH:MM:SS' };
   if (from && to && from > to) return { ok: false, message: 'from must be on or before to' };
   if (from) { conditions.push(`${dateCol} >= ?`); params.push(from); }
-  if (to) { conditions.push(`${dateCol} < DATE_ADD(?, INTERVAL 1 DAY)`); params.push(to); }
+  if (to) { conditions.push(`${dateCol} <= ?`); params.push(to); }
 
   const search = String(body.search || '').trim();
   if (search) {

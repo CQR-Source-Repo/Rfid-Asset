@@ -7,17 +7,46 @@ const pendingToasts = [];
 const DEDUPE_MS = 5000;
 const recentByBase = new Map();
 
+const OFFLINE_MESSAGE = 'No internet connection. Please check your network and try again.';
+const UNREACHABLE_MESSAGE = 'Unable to reach the server. Please check your internet connection and try again.';
+const TIMEOUT_MESSAGE = 'Request timed out. Please check your connection and try again.';
+
+/** True when the browser reports offline, or Axios never got an HTTP response. */
+export function isNetworkError(error) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  if (!error || typeof error !== 'object') return false;
+  if (error.response) return false;
+  const code = error.code;
+  if (code === 'ERR_NETWORK' || code === 'ECONNABORTED' || code === 'ETIMEDOUT') return true;
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    msg === 'network error'
+    || msg.includes('failed to fetch')
+    || msg.includes('networkerror')
+    || msg.includes('err_internet_disconnected')
+    || msg.includes('err_connection')
+  );
+}
+
 export function formatAxiosErrorMessage(error) {
-  const d = error.response?.data;
-  if (typeof d === 'string') return d;
-  if (d?.message != null && d.message !== '') return String(d.message);
-  const st = error.response?.statusText;
-  if (st) return `Request failed: ${st} (${error.response.status})`;
-  if (error.code === 'ECONNABORTED') return 'Request timed out';
-  if (error.code === 'ERR_NETWORK' || error.message === 'Network Error') {
-    return 'Network error — check your connection';
+  if (typeof error === 'string') return error.trim() || 'Request failed';
+
+  // Prefer an explicit offline / unreachable message over generic "Login failed" style fallbacks.
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return OFFLINE_MESSAGE;
   }
-  return error.message || 'Request failed';
+  if (isNetworkError(error)) {
+    if (error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT') return TIMEOUT_MESSAGE;
+    return UNREACHABLE_MESSAGE;
+  }
+
+  const d = error?.response?.data;
+  if (typeof d === 'string' && d.trim()) return d;
+  if (d?.message != null && d.message !== '') return String(d.message);
+  const st = error?.response?.statusText;
+  if (st) return `Request failed: ${st} (${error.response.status})`;
+  if (error?.code === 'ECONNABORTED') return TIMEOUT_MESSAGE;
+  return error?.message || 'Request failed';
 }
 
 function errorBase(errorLike) {
@@ -42,6 +71,11 @@ export function resetApiErrorToastDedupe() {
 
 /** Show an API/backend failure in the global toast queue (sink set by ToastProvider). */
 export function toastApiFailure(errorLike, _contextLabel) {
+  // Session ended → forceLogout redirects to login with rfid_logout_reason; skip page toast.
+  if (errorLike && typeof errorLike === 'object') {
+    const code = errorLike.response?.data?.code;
+    if (code === 'SESSION_REVOKED' || code === 'USER_NOT_FOUND') return;
+  }
   const base = errorBase(errorLike);
   if (!shouldShowApiToast(base)) return;
   if (apiErrorSink) apiErrorSink(base);
@@ -77,6 +111,12 @@ function isAuthClientRequest(config) {
   );
 }
 
+/** Auth failures that clear the session and redirect to /login — avoid duplicate toasts. */
+function isSessionEndedError(error) {
+  const code = error?.response?.data?.code;
+  return code === 'SESSION_REVOKED' || code === 'USER_NOT_FOUND';
+}
+
 export function installUnhandledAxiosRejectionHandler() {
   if (typeof window === 'undefined') return;
 
@@ -85,6 +125,7 @@ export function installUnhandledAxiosRejectionHandler() {
     if (!axios.isAxiosError(reason)) return;
     event.preventDefault();
     if (isAuthClientRequest(reason.config)) return;
+    if (isSessionEndedError(reason)) return;
     toastApiFailure(reason);
   });
 }
