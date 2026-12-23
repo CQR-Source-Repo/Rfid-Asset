@@ -96,8 +96,9 @@ function mapReportAssetRow(r) {
 
 // Dashboard report data
 
-// Inventory vs Missing - "missing" = asset_inventory_status 'missing' (same rule as the dashboard
-// and the Assets "Missing" filter). The date range only scopes the per-asset movement columns.
+// Inventory vs Missing. In Stock is confirmed inventory only. Web-created assets stay
+// pending until a reader scan, so they are not counted as In Stock. The date range
+// only scopes the per-asset movement columns.
 router.get('/inventory-missing', async (req, res) => {
   const range = parseReportRange(req.query);
   if (!range.ok) return res.status(400).json({ message: range.message });
@@ -113,7 +114,16 @@ router.get('/inventory-missing', async (req, res) => {
     `SELECT COUNT(*) AS missing FROM assets a ${missingScope.sql}`,
     missingScope.params
   );
-  const inventory = total - missing;
+  const inventoryScope = scopeAssetWhere(req.authz, 'a', ["a.asset_inventory_status = 'in_inventory'"], []);
+  const [[{ inventory }]] = await db.query(
+    `SELECT COUNT(*) AS inventory FROM assets a ${inventoryScope.sql}`,
+    inventoryScope.params
+  );
+  const pendingScope = scopeAssetWhere(req.authz, 'a', ["a.asset_inventory_status = 'pending'"], []);
+  const [[{ pending }]] = await db.query(
+    `SELECT COUNT(*) AS pending FROM assets a ${pendingScope.sql}`,
+    pendingScope.params
+  );
 
   const [assetRows] = await db.query(
     `
@@ -126,7 +136,12 @@ router.get('/inventory-missing', async (req, res) => {
       CAST(NULL AS CHAR(255)) AS assigned_to,
       a.status AS asset_status,
       a.created_at AS created_at,
-      CASE WHEN a.asset_inventory_status = 'missing' THEN 'Missing' ELSE 'In Stock' END AS report_status,
+      CASE
+        WHEN a.asset_inventory_status = 'missing' THEN 'Missing'
+        WHEN a.asset_inventory_status = 'pending' THEN 'Pending'
+        WHEN a.asset_inventory_status = 'in_inventory' THEN 'In Stock'
+        ELSE 'Not in Inventory'
+      END AS report_status,
       COUNT(mh.id) AS movement_count,
       MAX(mh.moved_at) AS last_movement_at
     FROM assets a
@@ -150,12 +165,14 @@ router.get('/inventory-missing', async (req, res) => {
   res.json({
     inventory,
     missing,
+    pending,
     total,
     from: fromDate,
     to: toDate,
     assets,
     inventory_assets: assets.filter((asset) => asset.report_status === 'In Stock'),
     missing_assets: assets.filter((asset) => asset.report_status === 'Missing'),
+    pending_assets: assets.filter((asset) => asset.report_status === 'Pending'),
   });
 });
 
@@ -423,7 +440,7 @@ const OVERALL_PRESETS = {
   this_month: "a.created_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')",
 };
 
-const OVERALL_INVENTORY_STATUSES = ['in_inventory', 'missing', 'not_in_inventory'];
+const OVERALL_INVENTORY_STATUSES = ['in_inventory', 'missing', 'not_in_inventory', 'pending'];
 const OVERALL_EXPORT_MAX = 20000;
 
 const NUMERIC_VALUE_SQL = "TRIM(aav.value) REGEXP '^-?[0-9]+(\\\\.[0-9]+)?$'";
@@ -612,7 +629,8 @@ router.post('/overall', async (req, res, next) => {
     const [[summaryRow]] = await db.query(
       `SELECT COUNT(*) AS total,
         SUM(a.asset_inventory_status = 'in_inventory') AS in_inventory,
-        SUM(a.asset_inventory_status = 'missing') AS missing
+        SUM(a.asset_inventory_status = 'missing') AS missing,
+        SUM(a.asset_inventory_status = 'pending') AS pending
        ${baseFrom}`,
       scope.params
     );
@@ -620,6 +638,7 @@ router.post('/overall', async (req, res, next) => {
       total: Number(summaryRow.total || 0),
       in_inventory: Number(summaryRow.in_inventory || 0),
       missing: Number(summaryRow.missing || 0),
+      pending: Number(summaryRow.pending || 0),
     };
 
     const sortCol = OVERALL_SORT_MAP[String(body.sort || '').trim()] || 'a.created_at';

@@ -72,7 +72,9 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization', 'x-username', 'x-user-id', 'x-auth-token'],
 }));
 
-app.use(express.json({ limit: '10mb' }));
+// Import batches stay small, but a 1,00,000-row file can still produce large JSON on some calls.
+app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '80mb' }));
+app.use(express.urlencoded({ extended: true, limit: process.env.JSON_BODY_LIMIT || '80mb' }));
 
 // Optional JWT: sets req.user when Bearer token is valid (backward-compatible with x-user-id)
 const optionalVerifyToken = require('./middleware/optionalVerifyToken');
@@ -143,6 +145,7 @@ app.use('/api/handheld-devices', require('./routes/handheldDevices'));
 app.use('/api/unassigned-tags', require('./routes/unassignedTags'));
 app.use('/api/site-branding', siteBrandingRoutes);
 app.use('/api/site-license', require('./routes/siteLicense'));
+app.use('/api/site-settings', require('./routes/siteSettings'));
 
 const { startRuleEngine } = require('./ruleEngine');
 startRuleEngine();
@@ -187,7 +190,7 @@ app.use((err, req, res, next) => {
 
   if (err.type === 'entity.too.large') {
     return res.status(413).json({
-      message: 'Request body too large. Try fewer rows per import or split the file into smaller batches.',
+      message: 'Request body too large. Import supports up to 1,00,000 rows per file.',
     });
   }
 

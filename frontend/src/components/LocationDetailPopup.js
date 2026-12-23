@@ -63,7 +63,7 @@ export default function LocationDetailPopup({
   const byType = detail?.byType ?? detail?.assets_by_type ?? [];
   const recentTx = detail?.recentTx ?? detail?.recent_transactions ?? [];
   const recentAlerts = detail?.recentAlerts ?? detail?.recent_alerts ?? [];
-  const total = detail?.total ?? detail?.asset_count ?? 0;
+  const total = detail?.inventory_assets ?? detail?.total ?? detail?.asset_count ?? 0;
   const untagged = detail?.untagged_assets ?? detail?.untagged ?? 0;
   const locationType = detail?.location_type ?? detail?.loc?.location_type_name ?? '—';
 
@@ -163,6 +163,21 @@ export default function LocationDetailPopup({
                     Total Inventory
                   </span>
                   : <strong style={{ color: "#5a67d8" }}>{total}</strong>
+                </div>
+                <div>
+                  <span
+                    style={{
+                      color: "#555",
+                      minWidth: 140,
+                      display: "inline-block",
+                    }}
+                  >
+                    Pending Scan
+                  </span>
+                  :{" "}
+                  <strong style={{ color: (detail?.pending ?? detail?.pending_assets ?? 0) > 0 ? "#d97706" : "#276749" }}>
+                    {detail?.pending ?? detail?.pending_assets ?? 0}
+                  </strong>
                 </div>
                 <div>
                   <span

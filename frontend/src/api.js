@@ -9,13 +9,13 @@ import {
 import { isNetworkError } from "./apiErrorHandling";
 
 /** API origin — used by axios and all upload image URLs. Local: set REACT_APP_API_BASE_URL=http://localhost:5004 in .env */
-export const API_BASE_URL = (
-  process.env.REACT_APP_API_BASE_URL || "https://testrfidasset.2cqr.in"
-).replace(/\/+$/, "");
-
 // export const API_BASE_URL = (
-//   process.env.REACT_APP_API_BASE_URL || "http://localhost:5004"
+//   process.env.REACT_APP_API_BASE_URL || "https://testrfidasset.2cqr.in"
 // ).replace(/\/+$/, "");
+
+export const API_BASE_URL = (
+  process.env.REACT_APP_API_BASE_URL || "http://localhost:5004"
+).replace(/\/+$/, "");
 
 const api = axios.create({ baseURL: `${API_BASE_URL}/api` });
 
@@ -72,6 +72,13 @@ async function refreshAccessToken() {
   } finally {
     refreshPromise = null;
   }
+}
+
+function requestUsedCurrentAccessToken(config) {
+  const header = config?.headers?.Authorization || config?.headers?.authorization;
+  const current = getAccessToken();
+  if (!header || !current) return true;
+  return String(header) === `Bearer ${current}`;
 }
 
 function forceLogout(reason) {
@@ -131,11 +138,14 @@ api.interceptors.response.use(
 
     // Force-login elsewhere: access JWT may still be valid, but the session is dead.
     // Do not attempt refresh — clear auth so RequireAuth navigates to /login.
+    // A late response from the previous token must not sign out a newer login.
     if (error.response?.data?.code === "SESSION_REVOKED") {
-      forceLogout(
-        error.response?.data?.message ||
-          "You were signed out because this account signed in on another PC/device.",
-      );
+      if (requestUsedCurrentAccessToken(original)) {
+        forceLogout(
+          error.response?.data?.message ||
+            "You were signed out because this account signed in on another PC/device.",
+        );
+      }
       return Promise.reject(error);
     }
 
@@ -166,9 +176,11 @@ api.interceptors.response.use(
             "Your account has been removed. Please sign in again.",
         );
       } else if (refreshErr.response?.data?.code === "SESSION_REVOKED") {
-        forceLogout(
-          "You were signed out because this account signed in on another PC/device.",
-        );
+        if (requestUsedCurrentAccessToken(original)) {
+          forceLogout(
+            "You were signed out because this account signed in on another PC/device.",
+          );
+        }
       } else {
         forceLogout(
           refreshErr.response?.data?.message ||
@@ -474,6 +486,9 @@ export const updateSiteBranding = (fields, imageFile, opts) =>
 /** Site license (asset limit, reader slots, expiry) */
 export const getSiteLicense = () => api.get("/site-license");
 export const updateSiteLicense = (data) => api.put("/site-license", data);
+/** Idle logout timeout, in minutes. 0 turns idle logout off. */
+export const getSiteSettings = () => api.get("/site-settings");
+export const updateSiteSettings = (data) => api.put("/site-settings", data);
 export const issueHandheldLicense = (id) =>
   api.post(`/handheld-devices/${id}/license`);
 export const revokeHandheldLicense = (id) =>

@@ -27,6 +27,7 @@ import Depreciation      from './pages/Depreciation';
 import HandheldDevices   from './pages/HandheldDevices';
 import UnassignedTags    from './pages/UnassignedTags';
 import LicenseSettings   from './pages/LicenseSettings';
+import IdleSession       from './IdleSession';
 import { AuthProvider, useAuth } from './AuthContext';
 import { ToastProvider }         from './Toast';
 import ToastRouteSync            from './ToastRouteSync';
@@ -376,7 +377,7 @@ function SettingsDropdown() {
   }, []);
 
   const items = [
-    { icon: Building2, label: 'Profile', path: '/settings/profile', desc: 'Logo, favicon, app name, tagline & theme' },
+    { icon: Building2, label: 'Profile', path: '/settings/profile', desc: 'Logo, favicon, app name, theme & idle time' },
     { icon: KeyRound, label: 'License', path: '/settings/license', desc: 'Asset limits, reader slots & expiry' },
     { icon: Tag, label: 'Tag Management', path: '/settings', desc: 'Manage tag types & tag recommendations' },
     { icon: Truck, label: 'Vendors', path: '/settings/vendors', desc: 'Manage asset vendors & suppliers' },
@@ -727,6 +728,7 @@ function AppShell() {
 
   return (
     <div style={{ display: 'flex', height: '100vh', overflow: 'hidden', background: theme.contentBg }}>
+      <IdleSession />
 
       {/* Desktop sidebar */}
       <div style={{ flexShrink: 0, height: '100vh', position: 'sticky', top: 0 }} className="sidebar-desktop">
@@ -780,6 +782,7 @@ function AppShell() {
             <Route path="/audit-log"             element={<AdminRoute><AuditLog /></AdminRoute>} />
             <Route path="/settings"             element={<SuperAdminRoute><AppSettings /></SuperAdminRoute>} />
             <Route path="/settings/profile"   element={<SuperAdminRoute><ProfileSettings /></SuperAdminRoute>} />
+            <Route path="/settings/session"   element={<Navigate to="/settings/profile" replace />} />
             <Route path="/settings/license"   element={<SuperAdminRoute><LicenseSettings /></SuperAdminRoute>} />
             <Route path="/settings/tag-types" element={<SuperAdminRoute><TagTypesSettings /></SuperAdminRoute>} />
             <Route path="/settings/vendors"   element={<SuperAdminRoute><VendorsSettings /></SuperAdminRoute>} />

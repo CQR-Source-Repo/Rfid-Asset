@@ -33,7 +33,7 @@ async function verifyToken(req, res, next) {
     let rows;
     try {
       [rows] = await db.query(
-        'SELECT id, web_sessions_revoked_at FROM users WHERE id = ? LIMIT 1',
+        'SELECT id, UNIX_TIMESTAMP(web_sessions_revoked_at) AS revoked_unix FROM users WHERE id = ? LIMIT 1',
         [decoded.id]
       );
     } catch (err) {
@@ -48,17 +48,15 @@ async function verifyToken(req, res, next) {
       });
     }
 
-    const revokedAt = rows[0].web_sessions_revoked_at;
+    const revokedUnix = rows[0].revoked_unix == null ? null : Number(rows[0].revoked_unix);
     // Only web tokens (no deviceId) are killed by force-login on another PC.
-    if (!decoded.deviceId && revokedAt && decoded.iat) {
-      const revokedMs = new Date(revokedAt).getTime();
-      if (Number.isFinite(revokedMs) && decoded.iat * 1000 < revokedMs) {
-        return res.status(403).json({
-          status: false,
-          message: 'Session was signed out because you logged in elsewhere',
-          code: 'SESSION_REVOKED',
-        });
-      }
+    // Compare whole seconds: JWT iat and the revoke stamp are both second-resolution.
+    if (!decoded.deviceId && Number.isFinite(revokedUnix) && decoded.iat && decoded.iat < revokedUnix) {
+      return res.status(403).json({
+        status: false,
+        message: 'Session was signed out because you logged in elsewhere',
+        code: 'SESSION_REVOKED',
+      });
     }
 
     req.user = {

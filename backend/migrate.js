@@ -54,6 +54,8 @@ const files = [
   '041_unassigned_tags_location_last_seen.js',
   '042_rfid_services.js',
   '043_license_backfill_sessions.sql',
+  '044_asset_inventory_pending.sql',
+  '045_idle_timeout.sql',
 ];
 
 /** MySQL errors that are safe to skip when re-running migrations. */

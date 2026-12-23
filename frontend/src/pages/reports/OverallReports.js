@@ -32,6 +32,7 @@ const VALID_PRESETS = new Set(PRESETS.map((p) => p.value));
 
 const INVENTORY_STATUSES = [
   { value: 'in_inventory', label: 'In Inventory' },
+  { value: 'pending', label: 'Pending scan' },
   { value: 'missing', label: 'Missing' },
   { value: 'not_in_inventory', label: 'Not in Inventory' },
 ];
@@ -701,7 +702,7 @@ export default function OverallReports() {
   const [lookups, setLookups] = useState({ assetTypes: [], locations: [], tagTypes: [], vendors: [] });
   const [attributes, setAttributes] = useState([]);
   const [rows, setRows] = useState([]);
-  const [summary, setSummary] = useState({ total: 0, in_inventory: 0, missing: 0 });
+  const [summary, setSummary] = useState({ total: 0, in_inventory: 0, missing: 0, pending: 0 });
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -768,7 +769,7 @@ export default function OverallReports() {
         if (seq !== requestSeq.current) return;
         const body = r.data || {};
         setRows(Array.isArray(body.data) ? body.data : []);
-        setSummary(body.summary || { total: 0, in_inventory: 0, missing: 0 });
+        setSummary(body.summary || { total: 0, in_inventory: 0, missing: 0, pending: 0 });
         setTotalPages(body.pagination?.totalPages || 1);
       })
       .catch((e) => {
@@ -861,6 +862,7 @@ export default function OverallReports() {
       <div style={{ display: 'flex', gap: 12 }}>
         <StatPill label="Total (filtered)" value={summary.total} color={T.blue} bg={T.blueL} />
         <StatPill label="In Inventory" value={summary.in_inventory} color={T.green} bg={T.greenL} />
+        <StatPill label="Pending scan" value={summary.pending || 0} color={T.amber} bg={T.amberL} />
         <StatPill label="Missing" value={summary.missing} color={T.red} bg={T.redL} />
       </div>
 

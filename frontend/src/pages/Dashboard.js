@@ -321,6 +321,7 @@ export default function Dashboard() {
 
   const untagged = data ? (data.rfid_breakdown?.untagged || 0) : 0;
   const missing  = data?.missing_inventory ?? 0;
+  const pending  = data?.pending_inventory ?? 0;
 
   const [locationSearchNorm, setLocationSearchNorm] = useState('');
   useEffect(() => {
@@ -427,7 +428,8 @@ export default function Dashboard() {
           <div style={{ background: '#fff', borderRadius: 10, boxShadow: '0 1px 4px rgba(0,0,0,0.08)', padding: 18 }}>
             <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12, color: '#1a1f36' }}>Inventory Summary</div>
             {[
-              { label: 'Total Inventory', value: dashboardLoading ? '...' : (data?.total_assets ?? '—'), color: '#1a1f36' },
+              { label: 'Total Inventory', value: dashboardLoading ? '...' : (data?.total_inventory ?? '—'), color: '#1a1f36' },
+              { label: 'Pending Scan', value: dashboardLoading ? '...' : pending, color: '#d97706' },
               { label: 'Untagged Inventory', value: dashboardLoading ? '...' : untagged, color: '#d97706' },
               { label: 'Missing Inventory', value: dashboardLoading ? '...' : missing, color: '#e53e3e' },
               { label: 'Asset Types', value: dashboardLoading ? '...' : (data?.total_types ?? '—'), color: '#5a67d8' },

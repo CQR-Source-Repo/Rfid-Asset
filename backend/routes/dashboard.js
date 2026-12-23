@@ -86,6 +86,8 @@ router.get('/', async (req, res) => {
   let tagged;
   let untagged;
   let missing;
+  let inInventory;
+  let pending;
   let monthlyDistribution;
   let locationDistribution;
 
@@ -214,6 +216,20 @@ router.get('/', async (req, res) => {
     );
     missing = ms.missing;
 
+    const inventoryWhere = combineWhere([assetWhere.sql, "a.asset_inventory_status = 'in_inventory'"]);
+    const [[inv]] = await db.query(
+      `SELECT COUNT(*) AS in_inventory FROM assets a WHERE ${inventoryWhere}`,
+      assetWhere.params
+    );
+    inInventory = inv.in_inventory;
+
+    const pendingWhere = combineWhere([assetWhere.sql, "a.asset_inventory_status = 'pending'"]);
+    const [[pend]] = await db.query(
+      `SELECT COUNT(*) AS pending FROM assets a WHERE ${pendingWhere}`,
+      assetWhere.params
+    );
+    pending = pend.pending;
+
     const monthWhere = combineWhere([yearSql, assetWhere.sql]);
     const [monthRows] = await db.query(
       `SELECT MONTH(a.created_at) AS month, COUNT(*) AS count
@@ -289,6 +305,14 @@ router.get('/', async (req, res) => {
       "SELECT COUNT(*) AS missing FROM assets WHERE asset_inventory_status = 'missing'"
     );
     missing = ms;
+    const [[{ in_inventory: invCount }]] = await db.query(
+      "SELECT COUNT(*) AS in_inventory FROM assets WHERE asset_inventory_status = 'in_inventory'"
+    );
+    inInventory = invCount;
+    const [[{ pending: pendCount }]] = await db.query(
+      "SELECT COUNT(*) AS pending FROM assets WHERE asset_inventory_status = 'pending'"
+    );
+    pending = pendCount;
 
     const [monthRows] = await db.query(
       `SELECT MONTH(a.created_at) AS month, COUNT(*) AS count
@@ -330,6 +354,8 @@ router.get('/', async (req, res) => {
     recent_movements: recentMovements,
     rfid_breakdown: { tagged, untagged },
     missing_inventory: Number(missing),
+    total_inventory: Number(inInventory),
+    pending_inventory: Number(pending),
     monthlyDistribution,
     locationDistribution,
   };

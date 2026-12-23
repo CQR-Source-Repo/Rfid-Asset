@@ -31,7 +31,7 @@ const { buildAttrFilterConditions } = require('../lib/assetScope');
 const { lastSeenSql } = require('../lib/assetLastSeen');
 const fs = require('fs').promises;
 
-const ASSET_INVENTORY_STATUSES = ['in_inventory', 'missing', 'not_in_inventory'];
+const ASSET_INVENTORY_STATUSES = ['in_inventory', 'missing', 'not_in_inventory', 'pending'];
 
 /** Remove a tag from the unassigned queue once it is assigned to an asset. */
 async function consumeUnassignedTag(tagValue, queryFn = db) {
@@ -67,6 +67,9 @@ function normalizeAssetInventoryStatus(val, defaultVal = 'in_inventory') {
     not_in_inventory: 'not_in_inventory',
     excluded: 'not_in_inventory',
     out_of_inventory: 'not_in_inventory',
+    pending: 'pending',
+    unconfirmed: 'pending',
+    pending_scan: 'pending',
   };
   const mapped = aliases[s] || (ASSET_INVENTORY_STATUSES.includes(s) ? s : null);
   return mapped || null;
@@ -417,9 +420,11 @@ router.post('/', requireModify('asset'), optionalImageUpload('assets'), async (r
   if (!current_location_id) errors.push('Location is required');
   if (!status || !status.toString().trim()) errors.push('Status is required');
   if (assetCode && (await isAssetCodeTaken(assetCode))) errors.push(`Asset ID / Asset Serial "${assetCode}" is already used by another asset`);
-  const invStatus = normalizeAssetInventoryStatus(asset_inventory_status, 'in_inventory');
-  if (asset_inventory_status !== undefined && asset_inventory_status !== null && asset_inventory_status !== '' && !invStatus)
+  // Web create only registers the asset. Inventory is confirmed later by a reader scan.
+  const requestedInv = normalizeAssetInventoryStatus(asset_inventory_status, 'pending');
+  if (asset_inventory_status !== undefined && asset_inventory_status !== null && asset_inventory_status !== '' && !requestedInv)
     errors.push(`asset_inventory_status must be one of: ${ASSET_INVENTORY_STATUSES.join(', ')}`);
+  const invStatus = requestedInv === 'not_in_inventory' ? 'not_in_inventory' : 'pending';
   validateOptionalRfidTag(rfid_tag, errors);
   if (errors.length) {
     if (req.file?.path) {
@@ -542,10 +547,14 @@ router.put('/:id', requireModify('asset'), optionalImageUpload('assets'), async 
   );
   if (!existing.length) return res.status(404).json({ message: 'Not found' });
 
-  const invStatus =
+  let invStatus =
     asset_inventory_status !== undefined && asset_inventory_status !== null && asset_inventory_status !== ''
-      ? normalizeAssetInventoryStatus(asset_inventory_status, 'in_inventory')
-      : existing[0].asset_inventory_status || 'in_inventory';
+      ? normalizeAssetInventoryStatus(asset_inventory_status, existing[0].asset_inventory_status || 'pending')
+      : existing[0].asset_inventory_status || 'pending';
+  // A reader scan is what confirms inventory. Saving the asset on the web does not.
+  if (existing[0].asset_inventory_status === 'pending' && invStatus === 'in_inventory') {
+    invStatus = 'pending';
+  }
 
   const imagePatch = await resolveAssetImageOnUpdate({
     existing: existing[0],

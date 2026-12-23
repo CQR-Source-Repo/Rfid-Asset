@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ImageIcon, Upload, Type, LayoutTemplate, PanelLeft, Monitor, Palette, Globe,
+  ImageIcon, Upload, Type, LayoutTemplate, PanelLeft, Monitor, Palette, Globe, Clock,
 } from 'lucide-react';
-import { updateSiteBranding } from '../../api';
+import { getSiteSettings, updateSiteBranding, updateSiteSettings } from '../../api';
 import { useBranding } from '../../BrandingContext';
 import AppBrand from '../../components/AppBrand';
 import { toastApiFailure } from '../../apiErrorHandling';
@@ -198,6 +198,8 @@ export default function ProfileTab() {
   const [removeLogo, setRemoveLogo] = useState(false);
   const [faviconFile, setFaviconFile] = useState(null);
   const [removeFavicon, setRemoveFavicon] = useState(false);
+  const [idleMinutes, setIdleMinutes] = useState('15');
+  const [savedIdleMinutes, setSavedIdleMinutes] = useState('15');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [blobUrl, setBlobUrl] = useState(null);
@@ -215,6 +217,21 @@ export default function ProfileTab() {
     setRemoveFavicon(false);
     setError('');
   }, [branding]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getSiteSettings()
+      .then((res) => {
+        if (cancelled) return;
+        const value = String(res.data?.idle_timeout_minutes ?? 15);
+        setIdleMinutes(value);
+        setSavedIdleMinutes(value);
+      })
+      .catch((e) => {
+        if (!cancelled) toastApiFailure(e, 'Profile');
+      });
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     if (!logoFile) {
@@ -249,16 +266,18 @@ export default function ProfileTab() {
     const nameChanged = appName.trim() !== (branding.app_name || '').trim();
     const subChanged = appSubtitle.trim() !== (branding.app_subtitle || '').trim();
     const themeChanged = normalizeThemeId(themeId) !== normalizeThemeId(branding.theme);
+    const idleChanged = String(idleMinutes).trim() !== String(savedIdleMinutes).trim();
     return (
       nameChanged
       || subChanged
       || themeChanged
+      || idleChanged
       || logoFile != null
       || removeLogo
       || faviconFile != null
       || removeFavicon
     );
-  }, [appName, appSubtitle, themeId, branding, logoFile, removeLogo, faviconFile, removeFavicon]);
+  }, [appName, appSubtitle, themeId, branding, idleMinutes, savedIdleMinutes, logoFile, removeLogo, faviconFile, removeFavicon]);
 
   const resetForm = useCallback(() => {
     setAppName(branding.app_name || '');
@@ -268,30 +287,56 @@ export default function ProfileTab() {
     setRemoveLogo(false);
     setFaviconFile(null);
     setRemoveFavicon(false);
+    setIdleMinutes(savedIdleMinutes);
     setError('');
     setUploadFieldKey((k) => k + 1);
     setFaviconFieldKey((k) => k + 1);
-  }, [branding]);
+  }, [branding, savedIdleMinutes]);
 
   const save = async () => {
     const name = appName.trim();
     const subtitle = appSubtitle.trim();
     if (!name) { setError('App name is required'); return; }
     if (!subtitle) { setError('Subtitle is required'); return; }
+    const idleValue = Number(idleMinutes);
+    if (!Number.isInteger(idleValue) || idleValue < 0 || idleValue > 1440) {
+      setError('Idle time must be a whole number of minutes from 0 to 1440');
+      return;
+    }
+
+    const brandingDirty = (
+      name !== (branding.app_name || '').trim()
+      || subtitle !== (branding.app_subtitle || '').trim()
+      || normalizeThemeId(themeId) !== normalizeThemeId(branding.theme)
+      || logoFile != null
+      || removeLogo
+      || faviconFile != null
+      || removeFavicon
+    );
+    const idleChanged = String(idleValue) !== String(savedIdleMinutes).trim();
 
     setSaving(true);
     setError('');
     try {
-      await updateSiteBranding(
-        { app_name: name, app_subtitle: subtitle, theme: normalizeThemeId(themeId) },
-        logoFile,
-        {
-          removeLogo,
-          faviconFile,
-          removeFavicon,
-        }
-      );
-      await refreshBranding();
+      if (brandingDirty) {
+        await updateSiteBranding(
+          { app_name: name, app_subtitle: subtitle, theme: normalizeThemeId(themeId) },
+          logoFile,
+          {
+            removeLogo,
+            faviconFile,
+            removeFavicon,
+          }
+        );
+        await refreshBranding();
+      }
+      if (idleChanged) {
+        const { data } = await updateSiteSettings({ idle_timeout_minutes: idleValue });
+        const saved = String(data.idle_timeout_minutes);
+        setIdleMinutes(saved);
+        setSavedIdleMinutes(saved);
+        window.dispatchEvent(new Event('rfid-idle-timeout-changed'));
+      }
       setLogoFile(null);
       setRemoveLogo(false);
       setFaviconFile(null);
@@ -427,6 +472,31 @@ export default function ProfileTab() {
                   else if (branding.favicon_url) setRemoveFavicon(true);
                 }}
               />
+            </section>
+
+            <section className="profile-block">
+              <SectionHead
+                icon={Clock}
+                title="Session"
+                description="When the screen stays idle for this long, the web app signs the user out and opens the login page."
+              />
+              <div className="profile-fields">
+                <div className="profile-field">
+                  <label htmlFor="profile-idle-minutes">Idle time (minutes)</label>
+                  <input
+                    id="profile-idle-minutes"
+                    type="number"
+                    min="0"
+                    max="1440"
+                    step="1"
+                    value={idleMinutes}
+                    onChange={(e) => setIdleMinutes(e.target.value)}
+                  />
+                  <span className="profile-field-hint">
+                    Mouse, keyboard, touch, and scroll count as activity. Use 0 to keep the session open until the user signs out.
+                  </span>
+                </div>
+              </div>
             </section>
           </div>
 

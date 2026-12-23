@@ -61,6 +61,8 @@ async function getLocationDashboardDetail(locationId, assetScope = null) {
        SUM(CASE WHEN a.status = 'maintenance' THEN 1 ELSE 0 END) AS maintenance_assets,
        SUM(CASE WHEN a.status = 'inactive' THEN 1 ELSE 0 END) AS inactive_assets,
        SUM(CASE WHEN a.asset_inventory_status = 'missing' THEN 1 ELSE 0 END) AS missing_assets,
+       SUM(CASE WHEN a.asset_inventory_status = 'in_inventory' THEN 1 ELSE 0 END) AS inventory_assets,
+       SUM(CASE WHEN a.asset_inventory_status = 'pending' THEN 1 ELSE 0 END) AS pending_assets,
        SUM(CASE WHEN a.rfid_tag IS NULL OR TRIM(a.rfid_tag) = '' THEN 1 ELSE 0 END) AS untagged_assets
      FROM assets a
      WHERE a.current_location_id = ?${assetJoinFilter}`,
@@ -128,7 +130,10 @@ async function getLocationDashboardDetail(locationId, assetScope = null) {
 
   const untagged = Number(assetStats.untagged_assets) || 0;
   const missing = Number(assetStats.missing_assets) || 0;
-  const total = Number(assetStats.asset_count) || 0;
+  const inventory = Number(assetStats.inventory_assets) || 0;
+  const pending = Number(assetStats.pending_assets) || 0;
+  const assetCount = Number(assetStats.asset_count) || 0;
+  const total = inventory;
 
   return {
     id: loc.id,
@@ -138,11 +143,13 @@ async function getLocationDashboardDetail(locationId, assetScope = null) {
     parent_location: loc.parent_name || null,
     parent_id: loc.parent_id,
     location_type: loc.location_type_name || null,
-    asset_count: total,
+    asset_count: assetCount,
     active_assets: Number(assetStats.active_assets) || 0,
     maintenance_assets: Number(assetStats.maintenance_assets) || 0,
     inactive_assets: Number(assetStats.inactive_assets) || 0,
     missing_assets: missing,
+    pending_assets: pending,
+    inventory_assets: inventory,
     untagged_assets: untagged,
     child_locations_count: Number(child_locations_count) || 0,
     sub_locations: subLocs,
@@ -153,6 +160,7 @@ async function getLocationDashboardDetail(locationId, assetScope = null) {
     loc,
     total,
     missing,
+    pending,
     untagged,
     subLocs,
     byType,

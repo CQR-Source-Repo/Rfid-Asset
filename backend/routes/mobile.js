@@ -161,8 +161,8 @@ function toEpochMs(value) {
 
 /**
  * Assets in the user's scope, in the Android asset shape.
- * inventoryStatus: inventory | missing (not_in_inventory is reported as missing).
- * status: UNTAGGED (no rfid) | MISSING | INVENTORIED.
+ * inventoryStatus: inventory | pending | missing (not_in_inventory is reported as missing).
+ * status: UNTAGGED (no rfid) | PENDING | MISSING | INVENTORIED.
  */
 async function fetchMobileAssets(req, extraConditions = [], extraParams = []) {
   const scoped = scopeAssetWhere(req.authz, "a", extraConditions, extraParams);
@@ -199,9 +199,14 @@ async function fetchMobileAssets(req, extraConditions = [], extraParams = []) {
   return rows.map((a) => {
     const rfid = a.rfid_tag && String(a.rfid_tag).trim() ? a.rfid_tag : null;
     const inventoryStatus =
-      a.asset_inventory_status === "in_inventory" ? "inventory" : "missing";
+      a.asset_inventory_status === "in_inventory"
+        ? "inventory"
+        : a.asset_inventory_status === "pending"
+          ? "pending"
+          : "missing";
     let status = "INVENTORIED";
     if (!rfid) status = "UNTAGGED";
+    else if (a.asset_inventory_status === "pending") status = "PENDING";
     else if (inventoryStatus === "missing") status = "MISSING";
     return {
       id: a.id,
@@ -926,7 +931,10 @@ async function updateSyncedAsset(req, item, f, existing, attrCache) {
       f.description !== undefined
         ? f.description || null
         : existing.description,
-    invStatus: f.invStatus || existing.asset_inventory_status || "in_inventory",
+    invStatus:
+      existing.asset_inventory_status === "pending"
+        ? "pending"
+        : f.invStatus || existing.asset_inventory_status || "in_inventory",
   };
 
   if (
@@ -1205,34 +1213,41 @@ router.post("/tags/scan", requireModify("asset"), async (req, res, next) => {
         // A scan older than the asset's last movement never moves it.
         if (!scanNotOlder(t.seenMs, asset.last_moved_at)) continue;
 
-        const differs = Number(asset.current_location_id) !== locationId;
+        const fromLocationId = asset.current_location_id;
+        const differs = Number(fromLocationId) !== locationId;
         const wasMissing = asset.asset_inventory_status === "missing";
-        if (!differs && !wasMissing) continue;
+        const wasPending = asset.asset_inventory_status === "pending";
+        if (!differs && !wasMissing && !wasPending) continue;
 
-        if (wasMissing) {
+        if (wasMissing || wasPending) {
           await conn.query(
             `UPDATE assets SET asset_inventory_status = 'in_inventory', current_location_id = ?,
                updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
             [locationId, asset.id],
           );
           counts.found += 1;
+          asset.asset_inventory_status = "in_inventory";
         } else {
           await conn.query(
             "UPDATE assets SET current_location_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             [locationId, asset.id],
           );
         }
+        asset.current_location_id = locationId;
+        asset.last_moved_at = new Date(t.seenMs || Date.now());
         if (differs) counts.moved += 1;
         await conn.query(
           `INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes, moved_at)
            VALUES (?, ?, ?, ?, COALESCE(FROM_UNIXTIME(? / 1000), CURRENT_TIMESTAMP))`,
           [
             asset.id,
-            asset.current_location_id,
+            fromLocationId,
             locationId,
             wasMissing
               ? `Found at ${location.name} · ${deviceName}`
-              : `Handheld scan · ${deviceName} · ${location.name}`,
+              : wasPending
+                ? `Confirmed in inventory at ${location.name} · ${deviceName}`
+                : `Handheld scan · ${deviceName} · ${location.name}`,
             t.seenMs,
           ],
         );

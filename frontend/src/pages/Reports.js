@@ -41,7 +41,6 @@ const REPORT_ASSET_EXPORT_COLUMNS = [
   { header: 'Asset Name', key: 'asset_name' },
   { header: 'Tag Type', key: 'tag_type_name' },
   { header: 'Location', key: 'location' },
-  { header: 'Assigned To', key: 'assigned_to' },
   { header: 'Status', key: 'asset_status' },
   { header: 'Created', key: 'created_at' },
 ];
@@ -77,28 +76,32 @@ function exportReportAssetsPDF(rows, title, filename) {
 /** Inventory vs Missing — backend `inventory_assets` + `missing_assets`. */
 function inventoryMissingAssetLists(body) {
   if (!body || typeof body !== 'object') {
-    return { inventory: [], missing: [] };
+    return { inventory: [], missing: [], pending: [] };
   }
-  if (Array.isArray(body.inventory_assets) || Array.isArray(body.missing_assets)) {
+  if (Array.isArray(body.inventory_assets) || Array.isArray(body.missing_assets) || Array.isArray(body.pending_assets)) {
     return {
       inventory: Array.isArray(body.inventory_assets) ? body.inventory_assets : [],
       missing: Array.isArray(body.missing_assets) ? body.missing_assets : [],
+      pending: Array.isArray(body.pending_assets) ? body.pending_assets : [],
     };
   }
   const assets = Array.isArray(body.assets) ? body.assets : [];
   return {
     inventory: assets.filter((a) => a.report_status === 'In Stock'),
     missing: assets.filter((a) => a.report_status === 'Missing'),
+    pending: assets.filter((a) => a.report_status === 'Pending'),
   };
 }
 
 function inventoryMissingExportSections(body) {
-  const { inventory: inventoryRaw, missing: missingRaw } = inventoryMissingAssetLists(body);
+  const { inventory: inventoryRaw, missing: missingRaw, pending: pendingRaw } = inventoryMissingAssetLists(body);
   const inventory = formatAssetRowsForExport(inventoryRaw);
   const missing = formatAssetRowsForExport(missingRaw);
+  const pending = formatAssetRowsForExport(pendingRaw);
   const columns = INVENTORY_MISSING_EXPORT_COLUMNS;
   return [
-    { name: 'In Stock', title: 'In Stock (not marked missing)', columns, rows: inventory },
+    { name: 'In Stock', title: 'In Stock (confirmed by scan)', columns, rows: inventory },
+    { name: 'Pending Scan', title: 'Pending scan (created, not yet confirmed)', columns, rows: pending },
     { name: 'Missing Assets', title: 'Missing (inventory status: missing)', columns, rows: missing },
   ];
 }
@@ -180,6 +183,7 @@ function DashboardReports() {
 
   const invData = inventoryMissing ? [
     { name: 'In Stock', value: inventoryMissing.inventory },
+    { name: 'Pending scan', value: inventoryMissing.pending || 0 },
     { name: 'Missing', value: inventoryMissing.missing },
   ] : [];
 
@@ -252,6 +256,7 @@ function DashboardReports() {
           <>
             <div style={{ display: 'flex', gap: 10, marginBottom: 16 }}>
               <StatPill label="In Stock"  value={inventoryMissing.inventory} color={T.green}  bg={T.greenL} />
+              <StatPill label="Pending scan" value={inventoryMissing.pending || 0} color={T.amber} bg={T.amberL} />
               <StatPill label="Missing"   value={inventoryMissing.missing}   color={T.red}    bg={T.redL}   />
               <StatPill label="Total"     value={inventoryMissing.total}     color={T.blue}   bg={T.blueL}  />
             </div>
@@ -261,6 +266,7 @@ function DashboardReports() {
                   cx="50%" cy="50%" innerRadius={52} outerRadius={78}
                   paddingAngle={3} strokeWidth={0}>
                   <Cell fill={T.green} />
+                  <Cell fill={T.amber} />
                   <Cell fill={T.red}   />
                 </Pie>
                 <Tooltip content={<ChartTooltip />} />

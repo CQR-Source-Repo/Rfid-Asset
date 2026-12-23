@@ -14,7 +14,7 @@ const {
 const { assertCanCreateAssets } = require('../lib/siteLicense');
 
 const ASSET_COLS =
-  'asset_code, name, rfid_tag, tag_type_id, vendor_id, asset_type_id, current_location_id, status, description';
+  'asset_code, name, rfid_tag, tag_type_id, vendor_id, asset_type_id, current_location_id, status, description, asset_inventory_status';
 
 /**
  * Ensure attribute definitions exist; returns Map keyed by `${typeId}:${attrNameLower}` -> attrId
@@ -201,7 +201,7 @@ function collectAttributePairs(rows, attrState, assetIdForRow) {
 
 async function batchInsertAssets(conn, rows) {
   if (!rows.length) return [];
-  const placeholders = rows.map(() => '(?,?,?,?,?,?,?,?,?)').join(',');
+  const placeholders = rows.map(() => '(?,?,?,?,?,?,?,?,?,?)').join(',');
   const vals = rows.flatMap((row) => [
     row.asset_code,
     row.name,
@@ -212,6 +212,7 @@ async function batchInsertAssets(conn, rows) {
     row._locationId,
     row.status || 'active',
     row.description || null,
+    'pending',
   ]);
   const [result] = await conn.query(
     `INSERT INTO assets (${ASSET_COLS}) VALUES ${placeholders}`,

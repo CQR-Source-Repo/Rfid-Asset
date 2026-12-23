@@ -285,7 +285,7 @@ async function logMovement(conn, assetId, fromId, toId, movedAt, notes) {
  * (its location becomes that zone when it resolves). Already-missing assets are left alone.
  */
 async function markMissing(conn, asset, r, antenna, resolveLocation, summary) {
-  if (asset.asset_inventory_status === 'missing') return;
+  if (asset.asset_inventory_status === 'missing' || asset.asset_inventory_status === 'pending') return;
   const zone = normalizeName(r.previousZoneName) || normalizeName(r.location);
   const zoneId = zone ? await resolveLocation(zone, r.readerName) : null;
   const locationId = zoneId || asset.current_location_id;
@@ -366,20 +366,20 @@ async function linkAssets(conn, accepted) {
       await markMissing(conn, asset, r, antenna, resolveLocation, summary);
       continue;
     }
-    if (r.eventType === 'OUT') continue;
 
     const locationName = sentLocationName(r);
     const target = locationName ? await resolveLocation(locationName, r.readerName) : null;
     const moves = target && Number(target) !== Number(asset.current_location_id);
 
-    if (asset.asset_inventory_status === 'missing') {
+    if (asset.asset_inventory_status === 'missing' || asset.asset_inventory_status === 'pending') {
       const foundAt = moves ? target : asset.current_location_id;
+      const wasPending = asset.asset_inventory_status === 'pending';
       await conn.query(
         "UPDATE assets SET asset_inventory_status = 'in_inventory', current_location_id = ? WHERE id = ?",
         [foundAt, asset.id]
       );
       await logMovement(conn, asset.id, asset.current_location_id, foundAt, r.eventDate,
-        `${FOUND_NOTE} ${locationName || 'reader'} · ${r.readerName}${antenna}`);
+        `${wasPending ? 'Confirmed in inventory' : FOUND_NOTE} ${locationName || 'reader'} · ${r.readerName}${antenna}`);
       asset.asset_inventory_status = 'in_inventory';
       asset.current_location_id = foundAt;
       asset.last_moved_at = r.eventDate;
@@ -388,6 +388,7 @@ async function linkAssets(conn, accepted) {
       summary.assetsFound += 1;
       continue;
     }
+    if (r.eventType === 'OUT') continue;
     if (!moves) continue;
 
     await conn.query('UPDATE assets SET current_location_id = ? WHERE id = ?', [target, asset.id]);

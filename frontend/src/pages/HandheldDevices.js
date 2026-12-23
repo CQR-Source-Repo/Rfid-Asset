@@ -33,7 +33,6 @@ function PageEmpty({ icon, title, hint }) {
   );
 }
 
-const PLATFORM_OPTIONS = ['Android', 'iOS', 'Windows', 'Other'];
 const READER_TYPE_OPTIONS = ['IR-Reader', '4-Port Reader'];
 const READER_MODE_OPTIONS = ['IN', 'OUT', 'MONITORING', 'IN/OUT'];
 const ANTENNA_ROLE_OPTIONS = [
@@ -117,7 +116,7 @@ function HandheldDeviceList() {
   const [selected, setSelected] = useState(null);
   const [search, setSearch] = useState('');
   const [modal, setModal] = useState(false);
-  const [form, setForm] = useState({ name: '', description: '', platform: '', is_active: true });
+  const [form, setForm] = useState({ name: '', description: '', is_active: true });
   const [errors, setErrors] = useState({});
   const [editing, setEditing] = useState(null);
   const [confirmDialog, setConfirmDialog] = useState(null);
@@ -187,7 +186,7 @@ function HandheldDeviceList() {
   }, [filtered, selected]);
 
   const openAdd = () => {
-    setForm({ name: '', description: '', platform: '', is_active: true });
+    setForm({ name: '', description: '', is_active: true });
     setErrors({});
     setEditing(null);
     setModal(true);
@@ -197,7 +196,6 @@ function HandheldDeviceList() {
     setForm({
       name: item.name,
       description: item.description || '',
-      platform: item.platform || '',
       is_active: !!item.is_active,
     });
     setErrors({});
@@ -219,7 +217,6 @@ function HandheldDeviceList() {
       const payload = {
         name,
         description: form.description.trim() || null,
-        platform: form.platform || null,
         is_active: form.is_active,
       };
       if (editing) {
@@ -393,16 +390,6 @@ function HandheldDeviceList() {
                 onChange={(e) => setForm({ ...form, description: e.target.value })}
                 placeholder="Optional notes"
               />
-            </div>
-            <div className="form-group">
-              <label>Platform</label>
-              <select value={form.platform} onChange={(e) => setForm({ ...form, platform: e.target.value })}>
-                <option value="">— Select platform —</option>
-                {PLATFORM_OPTIONS.map((p) => <option key={p} value={p}>{p}</option>)}
-                {form.platform && !PLATFORM_OPTIONS.includes(form.platform) && (
-                  <option value={form.platform}>{form.platform}</option>
-                )}
-              </select>
             </div>
             <div className="form-group" style={{ marginBottom: 8 }}>
               <label

@@ -1,4 +1,5 @@
 const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 const db = require('../db');
 const audit = require('../audit');
 const {
@@ -131,18 +132,26 @@ async function login(req, res) {
 
   if (force && activeSessions > 0) {
     await refreshTokenService.revokeWebSessionsForUser(user.id);
-    try {
-      await db.query(
-        'UPDATE users SET web_sessions_revoked_at = NOW() WHERE id = ?',
-        [user.id]
-      );
-    } catch (err) {
-      if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
-    }
   }
 
   const accessToken = generateAccessToken(user);
   const refreshToken = generateRefreshToken(user);
+
+  // Stamp the revoke time from this token's iat (Node clock). MySQL NOW() can be
+  // ahead of Node, and verifyToken would then treat the new login as an old session.
+  if (force && activeSessions > 0) {
+    const issuedAt = Number(jwt.decode(accessToken)?.iat);
+    if (Number.isFinite(issuedAt)) {
+      try {
+        await db.query(
+          'UPDATE users SET web_sessions_revoked_at = FROM_UNIXTIME(?) WHERE id = ?',
+          [issuedAt, user.id]
+        );
+      } catch (err) {
+        if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+      }
+    }
+  }
   const expiresAt = getRefreshTokenExpiryDate();
 
   await refreshTokenService.saveRefreshToken(user.id, refreshToken, expiresAt, { deviceId: null });

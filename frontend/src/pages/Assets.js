@@ -857,6 +857,7 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
           <div className="detail-row"><span className="detail-label">Vendor</span><span>: {detailDisplay(vendorName)}</span></div>
           <div className="detail-row"><span className="detail-label">Last Known Location</span><span>: {detailDisplay(locationName)}</span></div>
           <div className="detail-row"><span className="detail-label">Status</span><span>: {statusBadge(asset.status)}</span></div>
+          <div className="detail-row"><span className="detail-label">Inventory</span><span>: {inventoryStatusLabel(asset.asset_inventory_status)}</span></div>
           <div className="detail-row"><span className="detail-label">Created</span><span>: {formatDetailDate(asset.created_at)}</span></div>
         </div>
       </div>
@@ -897,11 +898,16 @@ function AssetDetail({ asset, types, locations, locationTree, tagTypes, vendors,
                 else { duration = `${secs} Sec${secs !== 1 ? 's' : ''}`; }
                 const isCurrent = !nextMove;
                 const cells = movementCells(t);
+                // Current stay uses the same RFID last seen as the Asset list.
+                // Older rows keep the time that stay ended or started.
+                const lastSeenDisp = isCurrent
+                  ? formatAssetLastSeenDisplay(t.lastseen ?? asset.lastseen ?? asset.lastSeen)
+                  : formatDateTime(movedAt);
                 return (
                   <tr key={t.id}>
                     <td>{cells.from}</td>
                     <td style={{ fontWeight: 500 }}>{cells.to}</td>
-                    <td>{formatDateTime(movedAt)}</td>
+                    <td>{lastSeenDisp}</td>
                     <td style={{ color: isCurrent ? '#7c8cf8' : '#555', fontSize: 13, fontWeight: isCurrent ? 500 : 400 }}>
                       {isCurrent ? `${duration.trim()} (now)` : duration.trim()}
                     </td>
@@ -1155,10 +1161,11 @@ const INVENTORY_STATUS_LABELS = {
   in_inventory: 'Inventory',
   missing: 'Missing',
   not_in_inventory: 'Not in inventory',
+  pending: 'Pending scan',
 };
 
 function inventoryStatusLabel(st) {
-  const k = String(st || 'in_inventory').toLowerCase();
+  const k = String(st || 'pending').toLowerCase();
   return INVENTORY_STATUS_LABELS[k] || k.replace(/_/g, ' ');
 }
 
@@ -1220,7 +1227,7 @@ function AssetTableThumb({ imageUrl, name }) {
 }
 
 function InventoryStatusCell({ status }) {
-  const st = String(status || 'in_inventory').toLowerCase();
+  const st = String(status || 'pending').toLowerCase();
   const base = {
     display: 'inline-flex',
     alignItems: 'center',
@@ -1240,6 +1247,11 @@ function InventoryStatusCell({ status }) {
   if (st === 'not_in_inventory') {
     return (
       <span title="Not in inventory" style={{ ...base, background: '#f1f5f9', color: '#64748b', border: '1px solid #e2e8f0' }} aria-label="Not in inventory">—</span>
+    );
+  }
+  if (st === 'pending') {
+    return (
+      <span title="Pending scan" style={{ ...base, background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a' }} aria-label="Pending scan">…</span>
     );
   }
   return (
@@ -2141,6 +2153,7 @@ export default function Assets() {
         >
           <option value="">Inventory status</option>
           <option value="in_inventory">Inventory</option>
+          <option value="pending">Pending scan</option>
           <option value="missing">Missing</option>
         </select>
         <select
@@ -2248,11 +2261,13 @@ export default function Assets() {
                 const lastSeenRaw = item.lastseen ?? item.lastSeen;
                 const lastSeenDisp = formatAssetLastSeenDisplay(lastSeenRaw);
                 const createdDisp = formatDateTime(item.created_at);
-                const isMissingRow = String(item.asset_inventory_status || '').toLowerCase() === 'missing';
+                const invStatus = String(item.asset_inventory_status || '').toLowerCase();
+                const isMissingRow = invStatus === 'missing';
+                const isPendingRow = invStatus === 'pending';
                 return (
                 <tr
                   key={item.id}
-                  className={isMissingRow ? 'assets-row-missing' : undefined}
+                  className={isMissingRow ? 'assets-row-missing' : isPendingRow ? 'assets-row-pending' : undefined}
                   style={{ background: checkedIds.has(item.id) ? '#f0f4ff' : 'inherit' }}
                 >
                   <td className="assets-col-check" style={{ padding: '10px 12px' }}><input type="checkbox" checked={checkedIds.has(item.id)} onChange={() => toggleCheck(item.id)} /></td>

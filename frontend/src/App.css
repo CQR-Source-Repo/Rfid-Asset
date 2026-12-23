@@ -1133,6 +1133,9 @@ tr:hover td { background: #f8fafc; }
 .assets-row-missing td {
   color: #b91c1c;
 }
+.assets-row-pending td {
+  color: #b45309;
+}
 .assets-bulk-bar {
   flex-shrink: 0;
   display: flex;

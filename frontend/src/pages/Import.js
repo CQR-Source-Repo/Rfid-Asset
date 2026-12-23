@@ -145,6 +145,25 @@ function downloadSample(type) {
 }
 
 const IMPORT_BATCH_SIZE = 500;
+/** Hard cap for one spreadsheet upload. */
+const IMPORT_MAX_ROWS = 100000;
+
+function uniqueImportNames(list) {
+  return [...new Set((list || []).map((n) => String(n || '').trim()).filter(Boolean))];
+}
+
+async function postImportRowBatches(url, rows, onBatch) {
+  const totalBatches = Math.ceil(rows.length / IMPORT_BATCH_SIZE) || 1;
+  const results = [];
+  for (let i = 0; i < rows.length; i += IMPORT_BATCH_SIZE) {
+    const batchIndex = Math.floor(i / IMPORT_BATCH_SIZE) + 1;
+    if (onBatch) onBatch(batchIndex, totalBatches);
+    const chunk = rows.slice(i, i + IMPORT_BATCH_SIZE);
+    const res = await api.post(url, { rows: chunk });
+    results.push(res.data || {});
+  }
+  return results;
+}
 
 const STATUS_BG = { insert: '#c6f6d5', update: '#dbeafe', error: '#fff5f5', skipped: '#e2e8f0' };
 const STATUS_COLOR = { insert: '#276749', update: '#1a56db', error: '#9b2c2c', skipped: '#555' };
@@ -497,6 +516,13 @@ function ImportWizard({ title, fields, endpoint }) {
             });
             rows.push(obj);
           }
+          if (rows.length > IMPORT_MAX_ROWS) {
+            showToast(
+              `This file has ${rows.length.toLocaleString('en-IN')} rows. Import supports up to ${IMPORT_MAX_ROWS.toLocaleString('en-IN')} rows (1 lakh). Split the file and try again.`,
+              'error'
+            );
+            return;
+          }
           setColumns(headers);
           setRawRows(rows);
           const { auto, savedAttrTypes, savedAttrMapping } = loadSaved(headers);
@@ -649,13 +675,22 @@ function ImportWizard({ title, fields, endpoint }) {
         return;
       }
       beginBusy('Checking import…');
-      const res = await api.post('/import/assets/check', { rows: mapped });
-      const { missingTypes, missingLocations, missingTagTypes, missingVendors } = res.data;
+      const checkResults = await postImportRowBatches('/import/assets/check', mapped, (batchIndex, totalBatches) => {
+        setImportProgress(
+          totalBatches > 1
+            ? `Checking import · batch ${batchIndex} of ${totalBatches}…`
+            : 'Checking import…'
+        );
+      });
+      const missingTypes = uniqueImportNames(checkResults.flatMap((d) => d.missingTypes || []));
+      const missingLocations = uniqueImportNames(checkResults.flatMap((d) => d.missingLocations || []));
+      const missingTagTypes = uniqueImportNames(checkResults.flatMap((d) => d.missingTagTypes || []));
+      const missingVendors = uniqueImportNames(checkResults.flatMap((d) => d.missingVendors || []));
       const needsFix =
         missingTypes.length > 0 ||
         missingLocations.length > 0 ||
-        (missingTagTypes?.length || 0) > 0 ||
-        (missingVendors?.length || 0) > 0;
+        missingTagTypes.length > 0 ||
+        missingVendors.length > 0;
       if (needsFix) {
         setSmartFixDialog({
           missingTypes,
@@ -681,29 +716,47 @@ function ImportWizard({ title, fields, endpoint }) {
     beginBusy('Applying Smart Fix…');
     try {
       if (endpoint === 'asset-types') {
-        const fixRes = await api.post('/import/asset-types/smartfix', { rows: mappedRows });
-        const created = fixRes.data || {};
-        if (created.createdParents?.length) {
-          showToast(`Created ${created.createdParents.length} parent asset type(s)`, 'success');
+        const fixResults = await postImportRowBatches('/import/asset-types/smartfix', mappedRows, (batchIndex, totalBatches) => {
+          setImportProgress(
+            totalBatches > 1
+              ? `Applying Smart Fix · batch ${batchIndex} of ${totalBatches}…`
+              : 'Applying Smart Fix…'
+          );
+        });
+        const createdParents = uniqueImportNames(fixResults.flatMap((d) => d.createdParents || []));
+        if (createdParents.length) {
+          showToast(`Created ${createdParents.length} parent asset type(s)`, 'success');
         }
-        const rows = Array.isArray(created.rows) ? created.rows : [];
-        if (rows.length) {
-          applyPreviewRows(rows, unmapped);
-        } else {
-          await runPreview(mappedRows, unmapped);
-        }
+        await runPreview(mappedRows, unmapped);
         endBusy();
         return;
       }
-      const fixRes = await api.post('/import/assets/smartfix', { rows: mappedRows });
-      const created = fixRes.data || {};
-      const checkRes = await api.post('/import/assets/check', { rows: mappedRows });
-      const stillMissing = [
-        ...(checkRes.data?.missingTagTypes || []),
-        ...(checkRes.data?.missingVendors || []),
-        ...(checkRes.data?.missingTypes || []),
-        ...(checkRes.data?.missingLocations || []),
-      ];
+      const fixResults = await postImportRowBatches('/import/assets/smartfix', mappedRows, (batchIndex, totalBatches) => {
+        setImportProgress(
+          totalBatches > 1
+            ? `Applying Smart Fix · batch ${batchIndex} of ${totalBatches}…`
+            : 'Applying Smart Fix…'
+        );
+      });
+      const created = {
+        createdTypes: uniqueImportNames(fixResults.flatMap((d) => d.createdTypes || [])),
+        createdLocations: uniqueImportNames(fixResults.flatMap((d) => d.createdLocations || [])),
+        createdTagTypes: uniqueImportNames(fixResults.flatMap((d) => d.createdTagTypes || [])),
+        createdVendors: uniqueImportNames(fixResults.flatMap((d) => d.createdVendors || [])),
+      };
+      const checkResults = await postImportRowBatches('/import/assets/check', mappedRows, (batchIndex, totalBatches) => {
+        setImportProgress(
+          totalBatches > 1
+            ? `Rechecking import · batch ${batchIndex} of ${totalBatches}…`
+            : 'Rechecking import…'
+        );
+      });
+      const stillMissing = uniqueImportNames([
+        ...checkResults.flatMap((d) => d.missingTagTypes || []),
+        ...checkResults.flatMap((d) => d.missingVendors || []),
+        ...checkResults.flatMap((d) => d.missingTypes || []),
+        ...checkResults.flatMap((d) => d.missingLocations || []),
+      ]);
       if (stillMissing.length) {
         toastApiFailure(
           { response: { data: { message: `Could not create: ${stillMissing.join(', ')}` } } },
@@ -832,7 +885,7 @@ function ImportWizard({ title, fields, endpoint }) {
               ⬇ Download sample spreadsheet
             </button>
             <div style={{ width: '100%', fontSize: 12, color: '#888', marginTop: 4 }}>
-              Supports *.csv, *.xls, *.xlsx · Sample file uses <span style={{ color: '#e53e3e', fontWeight: 600 }}>red headers</span> for required columns
+              Supports *.csv, *.xls, *.xlsx · Maximum {IMPORT_MAX_ROWS.toLocaleString('en-IN')} rows (1 lakh) · Sample file uses <span style={{ color: '#e53e3e', fontWeight: 600 }}>red headers</span> for required columns
             </div>
           </div>
         )}

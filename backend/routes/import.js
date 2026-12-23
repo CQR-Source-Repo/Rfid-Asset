@@ -2,6 +2,19 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const audit = require('../audit');
+
+/** One import file / request may contain at most 1,00,000 data rows. */
+const IMPORT_MAX_ROWS = 100000;
+
+router.use((req, res, next) => {
+  const rows = req.body?.rows;
+  if (Array.isArray(rows) && rows.length > IMPORT_MAX_ROWS) {
+    return res.status(400).json({
+      message: `Import is limited to ${IMPORT_MAX_ROWS.toLocaleString('en-IN')} rows per file.`,
+    });
+  }
+  next();
+});
 const { executeAssetsImport } = require('../services/assetImportExecute');
 const { normalizeRfidTag, isValidRfidTag, validateOptionalRfidTag } = require('../lib/rfidMovements');
 const {

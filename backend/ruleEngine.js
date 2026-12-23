@@ -373,8 +373,8 @@ async function runRules() {
           }
         }
       } else if (rule.filter_type === 'inventory') {
-        // Count assets at location matching asset type
-        const count = scopedAssets.length;
+        // Count confirmed inventory only. Web-created assets stay pending until a reader scan.
+        const count = scopedAssets.filter((a) => a.asset_inventory_status === 'in_inventory').length;
         const ruleVal = parseInt(rule.inventory_value);
         let triggered = false;
         if (rule.inventory_condition === 'equal_to') triggered = count === ruleVal;
