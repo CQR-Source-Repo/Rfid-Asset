@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const audit = require('../audit');
-const authorizeRoles = require('../middleware/authorizeRoles');
+const { requirePermission } = require('../middleware/requireAuthz');
 
 const DEFAULT_IDLE_MINUTES = 15;
 const MIN_IDLE_MINUTES = 0;
@@ -41,7 +41,7 @@ router.get('/', async (req, res, next) => {
 });
 
 /** PUT /api/site-settings — Super Admin sets idle timeout */
-router.put('/', authorizeRoles('super_admin'), async (req, res, next) => {
+router.put('/', requirePermission('settings_manage'), async (req, res, next) => {
   try {
     const idle_timeout_minutes = normalizeIdleMinutes(req.body?.idle_timeout_minutes);
     if (idle_timeout_minutes == null) {

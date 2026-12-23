@@ -27,6 +27,8 @@ import Depreciation      from './pages/Depreciation';
 import HandheldDevices   from './pages/HandheldDevices';
 import UnassignedTags    from './pages/UnassignedTags';
 import LicenseSettings   from './pages/LicenseSettings';
+import RolesPage         from './pages/Roles';
+import { canTab, canManageUsers, canAnySettings, firstAllowedPath } from './access';
 import IdleSession       from './IdleSession';
 import { AuthProvider, useAuth } from './AuthContext';
 import { ToastProvider }         from './Toast';
@@ -368,6 +370,7 @@ function SettingsDropdown() {
   const ref = useRef(null);
   const navigate = useNavigate();
   const theme = useChromeTheme();
+  const { currentUser } = useAuth();
 
   // Close on outside click
   useEffect(() => {
@@ -377,11 +380,11 @@ function SettingsDropdown() {
   }, []);
 
   const items = [
-    { icon: Building2, label: 'Profile', path: '/settings/profile', desc: 'Logo, favicon, app name, theme & idle time' },
-    { icon: KeyRound, label: 'License', path: '/settings/license', desc: 'Asset limits, reader slots & expiry' },
-    { icon: Tag, label: 'Tag Management', path: '/settings', desc: 'Manage tag types & tag recommendations' },
-    { icon: Truck, label: 'Vendors', path: '/settings/vendors', desc: 'Manage asset vendors & suppliers' },
-  ];
+    { tab: 'settings_profile', icon: Building2, label: 'Profile', path: '/settings/profile', desc: 'Logo, favicon, app name, theme & idle time' },
+    { tab: 'settings_license', icon: KeyRound, label: 'License', path: '/settings/license', desc: 'Tagged asset limit, handheld approvals & expiry' },
+    { tab: 'settings_tag_types', icon: Tag, label: 'Tag Management', path: '/settings', desc: 'Manage tag types & tag recommendations' },
+    { tab: 'settings_vendors', icon: Truck, label: 'Vendors', path: '/settings/vendors', desc: 'Manage asset vendors & suppliers' },
+  ].filter((item) => canTab(currentUser, item.tab));
 
   const go = (path) => { navigate(path); setOpen(false); };
 
@@ -470,7 +473,7 @@ function SettingsDropdown() {
 /* ─── Top bar (inside main content) ─────────────────────────── */
 function TopBar() {
   const { currentUser } = useAuth();
-  const isSuperAdmin = currentUser?.profile_type === 'super_admin';
+  const showSettings = canAnySettings(currentUser);
 
   return (
     <div style={{
@@ -490,10 +493,10 @@ function TopBar() {
           width: 36,
           height: 36,
           flexShrink: 0,
-          visibility: isSuperAdmin ? 'visible' : 'hidden',
-          pointerEvents: isSuperAdmin ? 'auto' : 'none',
+          visibility: showSettings ? 'visible' : 'hidden',
+          pointerEvents: showSettings ? 'auto' : 'none',
         }}
-        aria-hidden={!isSuperAdmin}
+        aria-hidden={!showSettings}
       >
         <SettingsDropdown />
       </div>
@@ -501,19 +504,10 @@ function TopBar() {
   );
 }
 
-function SuperAdminRoute({ children }) {
+function TabRoute({ tab, children }) {
   const { currentUser } = useAuth();
-  if (currentUser?.profile_type !== 'super_admin') {
-    return <Navigate to="/" replace />;
-  }
-  return children;
-}
-
-function AdminRoute({ children }) {
-  const { currentUser } = useAuth();
-  const profile = currentUser?.profile_type;
-  if (profile !== 'super_admin' && profile !== 'admin') {
-    return <Navigate to="/" replace />;
+  if (!canTab(currentUser, tab)) {
+    return <Navigate to={firstAllowedPath(currentUser)} replace />;
   }
   return children;
 }
@@ -536,8 +530,7 @@ function Sidebar({ mobileOpen, onMobileClose }) {
   const { branding } = useBranding();
   const theme = useChromeTheme();
   const location = useLocation();
-  const isSuperAdmin = currentUser?.profile_type === 'super_admin';
-  const isAdmin      = currentUser?.profile_type === 'admin' || isSuperAdmin;
+  const manageUsers = canManageUsers(currentUser);
   const [license, setLicense] = useState(null);
 
   useEffect(() => {
@@ -596,7 +589,7 @@ function Sidebar({ mobileOpen, onMobileClose }) {
                   gap: 8, marginBottom: 6,
                 }}>
                   <span style={{ fontSize: 10.5, fontWeight: 600, color: S.muted, letterSpacing: 0.3 }}>
-                    ASSET LICENSE
+                    TAGGED ASSETS
                   </span>
                   <span style={{
                     fontSize: 11.5, fontWeight: 700,
@@ -622,7 +615,7 @@ function Sidebar({ mobileOpen, onMobileClose }) {
                       fontSize: 10, fontWeight: 600, padding: '2px 7px', borderRadius: 999,
                       background: 'rgba(248,113,113,0.25)', color: '#fecaca',
                     }}>
-                      Asset limit reached
+                      Tag limit reached
                     </span>
                   )}
                   {licenseExpired && (
@@ -649,39 +642,60 @@ function Sidebar({ mobileOpen, onMobileClose }) {
 
         {/* Nav */}
         <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '10px 0 8px' }} className="sidebar-scroll">
-          <NavItem to="/" icon={LayoutDashboard} label="Dashboard" end />
+          {canTab(currentUser, 'dashboard') && <NavItem to="/" icon={LayoutDashboard} label="Dashboard" end />}
 
           <SidebarDivider />
           <SectionLabel label="Manage" />
           <NavGroup label="Assets" icon={Package} defaultOpen>
-            <NavItem to="/assets"            icon={Package}   label="Assets"            indent />
-            <NavItem to="/asset-types"       icon={Tag}       label="Asset Types"       indent />
-            <NavItem to="/locations"         icon={MapPin}    label="Locations"         indent />
-            <NavItem to="/unassigned-tags"   icon={ScanLine}  label="Unassigned Tags"   indent />
-            <NavItem to="/users"             icon={Users}     label={isSuperAdmin ? 'Users' : 'My Profile'} indent />
+            {canTab(currentUser, 'assets') && <NavItem to="/assets"            icon={Package}   label="Assets"            indent />}
+            {canTab(currentUser, 'asset_types') && <NavItem to="/asset-types"       icon={Tag}       label="Asset Types"       indent />}
+            {canTab(currentUser, 'locations') && <NavItem to="/locations"         icon={MapPin}    label="Locations"         indent />}
+            {canTab(currentUser, 'unassigned_tags') && <NavItem to="/unassigned-tags"   icon={ScanLine}  label="Unassigned Tags"   indent />}
+            {canTab(currentUser, 'users') && <NavItem to="/users"             icon={Users}     label={manageUsers ? 'Users' : 'My Profile'} indent />}
+            {canTab(currentUser, 'roles') && <NavItem to="/roles"             icon={Users}     label="Roles"             indent />}
           </NavGroup>
 
-          <SidebarDivider />
-          <SectionLabel label="Tracking" />
-          <NavItem to="/movements"    icon={History} label="Trace History"  />
-          <NavItem to="/rules-alerts" icon={Bell}    label="Rules & Alerts" />
+          {canTab(currentUser, 'movements') || canTab(currentUser, 'rules_alerts') ? (
+            <>
+              <SidebarDivider />
+              <SectionLabel label="Tracking" />
+              {canTab(currentUser, 'movements') && <NavItem to="/movements"    icon={History} label="Trace History"  />}
+              {canTab(currentUser, 'rules_alerts') && <NavItem to="/rules-alerts" icon={Bell}    label="Rules & Alerts" />}
+            </>
+          ) : null}
 
-          <SidebarDivider />
-          <SectionLabel label="Import Manager" />
-          {isAdmin && <NavItem to="/import" icon={Upload} label="Import" />}
+          {canTab(currentUser, 'import') && (
+            <>
+              <SidebarDivider />
+              <SectionLabel label="Import Manager" />
+              <NavItem to="/import" icon={Upload} label="Import" />
+            </>
+          )}
 
-          <SidebarDivider />
-          <SectionLabel label="Mobile Readers" />
-          {isAdmin && <NavItem to="/handheld-devices" icon={Smartphone} label="Reader Setup" />}
+          {canTab(currentUser, 'handheld_devices') && (
+            <>
+              <SidebarDivider />
+              <SectionLabel label="Mobile Readers" />
+              <NavItem to="/handheld-devices" icon={Smartphone} label="Reader Setup" />
+            </>
+          )}
 
-          <SidebarDivider />
-          <SectionLabel label="Reports" />
-          <NavItem to="/reports"       icon={BarChart2}     label="Reports"        />
-          {isAdmin && <NavItem to="/audit-log" icon={ClipboardList} label="User Audit Log" />}
+          {canTab(currentUser, 'reports') || canTab(currentUser, 'audit_log') ? (
+            <>
+              <SidebarDivider />
+              <SectionLabel label="Reports" />
+              {canTab(currentUser, 'reports') && <NavItem to="/reports"       icon={BarChart2}     label="Reports"        />}
+              {canTab(currentUser, 'audit_log') && <NavItem to="/audit-log" icon={ClipboardList} label="User Audit Log" />}
+            </>
+          ) : null}
 
-          <SidebarDivider />
-          <SectionLabel label="Finance" />
-          <NavItem to="/depreciation"  icon={TrendingDown}  label="Depreciation"   />
+          {canTab(currentUser, 'depreciation') && (
+            <>
+              <SidebarDivider />
+              <SectionLabel label="Finance" />
+              <NavItem to="/depreciation"  icon={TrendingDown}  label="Depreciation"   />
+            </>
+          )}
         </div>
 
         {/* User card */}
@@ -698,7 +712,7 @@ function Sidebar({ mobileOpen, onMobileClose }) {
                 {currentUser?.username}
               </div>
               <div style={{ fontSize: 10.5, color: S.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 1 }}>
-                {PROFILE_LABELS[currentUser?.profile_type]}
+                {currentUser?.role_name || PROFILE_LABELS[currentUser?.profile_type]}
               </div>
             </div>
             <IconBtn onClick={logout} title="Sign out"><LogOut size={14} /></IconBtn>
@@ -768,25 +782,26 @@ function AppShell() {
 
         <main className="main-content" style={{ flex: 1, overflowY: 'auto', height: 0 }}>
           <Routes>
-            <Route path="/"                      element={<Dashboard />} />
-            <Route path="/assets"                element={<Assets />} />
-            <Route path="/asset-types"           element={<AssetTypes />} />
-            <Route path="/locations"             element={<Locations />} />
-            <Route path="/unassigned-tags"       element={<UnassignedTags />} />
-            <Route path="/movements"             element={<Movements />} />
-            <Route path="/import"                element={<AdminRoute><Import /></AdminRoute>} />
-            <Route path="/users"                 element={<UsersPage />} />
-            <Route path="/handheld-devices"      element={<AdminRoute><HandheldDevices /></AdminRoute>} />
-            <Route path="/rules-alerts"          element={<RulesAlerts />} />
-            <Route path="/reports"               element={<Reports />} />
-            <Route path="/audit-log"             element={<AdminRoute><AuditLog /></AdminRoute>} />
-            <Route path="/settings"             element={<SuperAdminRoute><AppSettings /></SuperAdminRoute>} />
-            <Route path="/settings/profile"   element={<SuperAdminRoute><ProfileSettings /></SuperAdminRoute>} />
+            <Route path="/"                      element={<TabRoute tab="dashboard"><Dashboard /></TabRoute>} />
+            <Route path="/assets"                element={<TabRoute tab="assets"><Assets /></TabRoute>} />
+            <Route path="/asset-types"           element={<TabRoute tab="asset_types"><AssetTypes /></TabRoute>} />
+            <Route path="/locations"             element={<TabRoute tab="locations"><Locations /></TabRoute>} />
+            <Route path="/unassigned-tags"       element={<TabRoute tab="unassigned_tags"><UnassignedTags /></TabRoute>} />
+            <Route path="/movements"             element={<TabRoute tab="movements"><Movements /></TabRoute>} />
+            <Route path="/import"                element={<TabRoute tab="import"><Import /></TabRoute>} />
+            <Route path="/users"                 element={<TabRoute tab="users"><UsersPage /></TabRoute>} />
+            <Route path="/roles"                 element={<TabRoute tab="roles"><RolesPage /></TabRoute>} />
+            <Route path="/handheld-devices"      element={<TabRoute tab="handheld_devices"><HandheldDevices /></TabRoute>} />
+            <Route path="/rules-alerts"          element={<TabRoute tab="rules_alerts"><RulesAlerts /></TabRoute>} />
+            <Route path="/reports"               element={<TabRoute tab="reports"><Reports /></TabRoute>} />
+            <Route path="/audit-log"             element={<TabRoute tab="audit_log"><AuditLog /></TabRoute>} />
+            <Route path="/settings"             element={<TabRoute tab="settings_tag_types"><AppSettings /></TabRoute>} />
+            <Route path="/settings/profile"   element={<TabRoute tab="settings_profile"><ProfileSettings /></TabRoute>} />
             <Route path="/settings/session"   element={<Navigate to="/settings/profile" replace />} />
-            <Route path="/settings/license"   element={<SuperAdminRoute><LicenseSettings /></SuperAdminRoute>} />
-            <Route path="/settings/tag-types" element={<SuperAdminRoute><TagTypesSettings /></SuperAdminRoute>} />
-            <Route path="/settings/vendors"   element={<SuperAdminRoute><VendorsSettings /></SuperAdminRoute>} />
-            <Route path="/depreciation"          element={<Depreciation />} />
+            <Route path="/settings/license"   element={<TabRoute tab="settings_license"><LicenseSettings /></TabRoute>} />
+            <Route path="/settings/tag-types" element={<TabRoute tab="settings_tag_types"><TagTypesSettings /></TabRoute>} />
+            <Route path="/settings/vendors"   element={<TabRoute tab="settings_vendors"><VendorsSettings /></TabRoute>} />
+            <Route path="/depreciation"          element={<TabRoute tab="depreciation"><Depreciation /></TabRoute>} />
             <Route path="*"                      element={<Navigate to="/" replace />} />
           </Routes>
         </main>

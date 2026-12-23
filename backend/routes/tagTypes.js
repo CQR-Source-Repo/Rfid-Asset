@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const audit = require('../audit');
+const { requirePermission } = require('../middleware/requireAuthz');
 
 // Get all
 router.get('/', async (req, res) => {
@@ -10,7 +11,7 @@ router.get('/', async (req, res) => {
 });
 
 // Create
-router.post('/', async (req, res) => {
+router.post('/', requirePermission('tag_types_manage'), async (req, res) => {
   const { name, description } = req.body;
   if (!name) return res.status(400).json({ message: 'Name is required' });
   const [existing] = await db.query('SELECT id FROM tag_types WHERE LOWER(name)=LOWER(?)', [name]);
@@ -21,7 +22,7 @@ router.post('/', async (req, res) => {
 });
 
 // Update
-router.put('/:id', async (req, res) => {
+router.put('/:id', requirePermission('tag_types_manage'), async (req, res) => {
   const { name, description } = req.body;
   if (!name) return res.status(400).json({ message: 'Name is required' });
   const [existing] = await db.query('SELECT id FROM tag_types WHERE LOWER(name)=LOWER(?) AND id!=?', [name, req.params.id]);
@@ -32,7 +33,7 @@ router.put('/:id', async (req, res) => {
 });
 
 // Bulk Delete
-router.delete('/bulk', async (req, res, next) => {
+router.delete('/bulk', requirePermission('tag_types_manage'), async (req, res, next) => {
   try {
     const { ids } = req.body;
     if (!Array.isArray(ids) || !ids.length)
@@ -50,7 +51,7 @@ router.delete('/bulk', async (req, res, next) => {
 });
 
 // Delete
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', requirePermission('tag_types_manage'), async (req, res) => {
   const [rows] = await db.query('SELECT name FROM tag_types WHERE id=?', [req.params.id]);
   await db.query('DELETE FROM tag_types WHERE id=?', [req.params.id]);
   if (rows.length) await audit.log('Asset', 'Deleted', `Tag type "${rows[0].name}" was deleted`, req.auditUser, req.auditUserId);
@@ -83,7 +84,7 @@ router.get('/recommendations', async (req, res) => {
 });
 
 // Save recommendation for asset type
-router.post('/recommendations', async (req, res) => {
+router.post('/recommendations', requirePermission('tag_types_manage'), async (req, res) => {
   const { asset_type_id, tag_type_id, reason } = req.body;
   await db.query(`
     INSERT INTO asset_type_tag_recommendations (asset_type_id, tag_type_id, reason)
@@ -94,7 +95,7 @@ router.post('/recommendations', async (req, res) => {
 });
 
 // Delete recommendation
-router.delete('/recommendations/:asset_type_id', async (req, res) => {
+router.delete('/recommendations/:asset_type_id', requirePermission('tag_types_manage'), async (req, res) => {
   await db.query('DELETE FROM asset_type_tag_recommendations WHERE asset_type_id = ?', [req.params.asset_type_id]);
   res.json({ message: 'Deleted' });
 });

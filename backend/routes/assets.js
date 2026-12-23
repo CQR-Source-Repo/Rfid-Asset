@@ -3,7 +3,7 @@ const router = express.Router();
 const db = require('../db');
 const { runRules } = require('../ruleEngine');
 const { shouldLogRfidTagMovement, insertRfidTagMovement, validateOptionalRfidTag } = require('../lib/rfidMovements');
-const { assertCanCreateAssets } = require('../lib/siteLicense');
+const { assertCanCreateAssets, isTaggedRfid, taggedSlotsNeeded } = require('../lib/siteLicense');
 const audit = require('../audit');
 const resourceImages = require('../controllers/resourceImages');
 const { uploadImageMiddleware, handleMulterImageError } = require('../helper/upload');
@@ -451,11 +451,13 @@ router.post('/', requireModify('asset'), optionalImageUpload('assets'), async (r
   let assetId;
   try {
     assetId = await withTransaction(db, async (conn) => {
-      const licenseErr = await assertCanCreateAssets(1, conn);
-      if (licenseErr) {
-        const e = new Error(licenseErr.body?.message || 'Asset license limit');
-        e.licenseErr = licenseErr;
-        throw e;
+      if (isTaggedRfid(rfid_tag)) {
+        const licenseErr = await assertCanCreateAssets(1, conn);
+        if (licenseErr) {
+          const e = new Error(licenseErr.body?.message || 'Asset license limit');
+          e.licenseErr = licenseErr;
+          throw e;
+        }
       }
       const [result] = await conn.query(
         `INSERT INTO assets (asset_code, rfid_tag, tag_type_id, vendor_id, name, asset_type_id,
@@ -547,6 +549,9 @@ router.put('/:id', requireModify('asset'), optionalImageUpload('assets'), async 
   );
   if (!existing.length) return res.status(404).json({ message: 'Not found' });
 
+  const nextRfid = rfid_tag || null;
+  const needsTagSlot = taggedSlotsNeeded(existing[0].rfid_tag, nextRfid) > 0;
+
   let invStatus =
     asset_inventory_status !== undefined && asset_inventory_status !== null && asset_inventory_status !== ''
       ? normalizeAssetInventoryStatus(asset_inventory_status, existing[0].asset_inventory_status || 'pending')
@@ -563,31 +568,56 @@ router.put('/:id', requireModify('asset'), optionalImageUpload('assets'), async 
     newAssetTypeId: asset_type_id,
   });
 
-  await db.query(
-    `UPDATE assets SET asset_code = ?, rfid_tag = ?, tag_type_id = ?, vendor_id = ?, name = ?,
+  const updateSql = `UPDATE assets SET asset_code = ?, rfid_tag = ?, tag_type_id = ?, vendor_id = ?, name = ?,
       asset_type_id = ?, current_location_id = ?, status = ?, description = ?, asset_inventory_status = ?,
-      image_url = ?, is_custom_image = ? WHERE id = ?`,
-    [
-      assetCode || existing[0].asset_code, rfid_tag || null, tag_type_id || null, vendor_id || null, name, asset_type_id,
-      current_location_id || null, status, description || null, invStatus,
-      imagePatch.imageUrl, imagePatch.isCustom, id,
-    ]
-  );
+      image_url = ?, is_custom_image = ? WHERE id = ?`;
+  const updateParams = [
+    assetCode || existing[0].asset_code, nextRfid, tag_type_id || null, vendor_id || null, name, asset_type_id,
+    current_location_id || null, status, description || null, invStatus,
+    imagePatch.imageUrl, imagePatch.isCustom, id,
+  ];
 
   const oldLocation = existing[0].current_location_id;
   const locId = current_location_id || oldLocation;
+
+  const applyUpdate = async (executor) => {
+    await executor.query(updateSql, updateParams);
+    if (current_location_id && current_location_id != oldLocation) {
+      await executor.query(
+        'INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes) VALUES (?, ?, ?, ?)',
+        [id, oldLocation, current_location_id, req.body.notes || null]
+      );
+    }
+    if (shouldLogRfidTagMovement(existing[0].rfid_tag, nextRfid) && locId) {
+      await insertRfidTagMovement(executor, id, locId);
+    }
+    await consumeUnassignedTag(nextRfid, executor);
+  };
+
+  try {
+    if (needsTagSlot) {
+      await withTransaction(db, async (conn) => {
+        const licenseErr = await assertCanCreateAssets(1, conn);
+        if (licenseErr) {
+          const e = new Error(licenseErr.body?.message || 'Asset license limit');
+          e.licenseErr = licenseErr;
+          throw e;
+        }
+        await applyUpdate(conn);
+      });
+    } else {
+      await applyUpdate(db);
+    }
+  } catch (txErr) {
+    if (txErr.licenseErr) {
+      return res.status(txErr.licenseErr.status).json(txErr.licenseErr.body);
+    }
+    throw txErr;
+  }
+
   if (current_location_id && current_location_id != oldLocation) {
-    await db.query(
-      'INSERT INTO movement_history (asset_id, from_location_id, to_location_id, notes) VALUES (?, ?, ?, ?)',
-      [id, oldLocation, current_location_id, req.body.notes || null]
-    );
-    // Trigger rule engine immediately for real-time alerts
     setImmediate(() => runRules().catch(e => console.error('Rule engine error:', e.message)));
   }
-  if (shouldLogRfidTagMovement(existing[0].rfid_tag, rfid_tag) && locId) {
-    await insertRfidTagMovement(db, id, locId);
-  }
-  await consumeUnassignedTag(rfid_tag);
   await audit.log('Asset', 'Modified', `Asset ID ${id} was updated`, req.auditUser, req.auditUserId);
   res.json({
     message: 'Updated',

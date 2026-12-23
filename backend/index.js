@@ -89,6 +89,8 @@ app.use((req, res, next) => {
 app.use('/api/auth', require('./routes/auth'));
 // Android login — public (no token yet); deviceName is mandatory and must be a registered handheld device
 app.post('/api/mobile/login', require('./controllers/authController').mobileLogin);
+// Handheld license request and status — public so Android can ask before login
+app.use('/api/mobile', require('./routes/mobileLicense'));
 // Handheld name check — public so the app can confirm the device before login
 app.use('/api/public/handheld-devices', require('./routes/publicHandheldDevices'));
 
@@ -133,6 +135,7 @@ app.use('/api/dashboard', require('./routes/dashboard'));
 app.use('/api/rfid', require('./routes/rfid'));
 app.use('/api/import', require('./routes/import'));
 app.use('/api/users', require('./routes/users'));
+app.use('/api/roles', require('./routes/roles'));
 app.use('/api/rules', require('./routes/rules'));
 app.use('/api/alerts', require('./routes/alerts'));
 app.use('/api/reports', require('./routes/reports'));

@@ -29,6 +29,17 @@ function blankToNull(v) {
   return s ? s : null;
 }
 
+/** List defaults must be one of the attribute options. Returns the option spelling. */
+function canonicalListDefault(attrType, defaultValue, listOptions) {
+  const def = blankToNull(defaultValue);
+  if (attrType !== 'list' || !def) return { value: def, error: null };
+  const hit = (listOptions || [])
+    .map((option) => String(option || '').trim())
+    .find((option) => option && option.toLowerCase() === def.toLowerCase());
+  if (!hit) return { value: null, error: `List default "${def}" must match one of the options` };
+  return { value: hit, error: null };
+}
+
 async function loadAttributeSnapshot(attrId) {
   const [[row]] = await db.query(
     'SELECT attr_type, default_value FROM asset_type_attributes WHERE id = ?',
@@ -154,6 +165,9 @@ router.post('/', requireModify('asset_type'), optionalImageUpload('asset_types')
     if (seenInBatch.has(attrName))
       return res.status(400).json({ message: `Duplicate attribute name in request: "${attrName}"` });
     seenInBatch.add(attrName);
+    const listDefault = canonicalListDefault(attr.attr_type || 'string', attr.default_value, attr.list_options);
+    if (listDefault.error) return res.status(400).json({ message: listDefault.error });
+    attr.default_value = listDefault.value;
   }
 
   let imageUrl = null;
@@ -174,7 +188,7 @@ router.post('/', requireModify('asset_type'), optionalImageUpload('asset_types')
     for (const attr of attrList) {
       const attrName = trimAttrName(attr.name);
       const attrType = attr.attr_type || 'string';
-      const defVal = attr.default_value != null && attr.default_value !== '' ? attr.default_value : null;
+      const defVal = blankToNull(attr.default_value);
       const [ins] = await conn.query(
         'INSERT INTO asset_type_attributes (asset_type_id, name, attr_type, default_value) VALUES (?, ?, ?, ?)',
         [typeId, attrName, attrType, defVal]
@@ -267,11 +281,14 @@ router.put('/:id', requireModify('asset_type'), optionalImageUpload('asset_types
       if (seenInBatch.has(attrName))
         return res.status(400).json({ message: `Duplicate attribute name in request: "${attrName}"` });
       seenInBatch.add(attrName);
+      const listDefault = canonicalListDefault(attr.attr_type || 'string', attr.default_value, attr.list_options);
+      if (listDefault.error) return res.status(400).json({ message: listDefault.error });
+      attr.default_value = listDefault.value;
     }
     for (const attr of attributes) {
       const attrName = trimAttrName(attr.name);
       const attrType = attr.attr_type || 'string';
-      const defVal = attr.default_value != null ? attr.default_value : null;
+      const defVal = blankToNull(attr.default_value);
       if (attr.id != null && attr.id !== '') {
         const [dup] = await db.query(
           'SELECT id FROM asset_type_attributes WHERE asset_type_id = ? AND BINARY TRIM(name) = BINARY ? AND id != ?',
@@ -419,9 +436,12 @@ router.post('/:id/attributes', requireModify('asset_type'), async (req, res) => 
   if (dup.length)
     return res.status(400).json({ message: `An attribute with the exact name "${name}" already exists for this asset type` });
 
+  const listDefault = canonicalListDefault(attr_type, default_value, list_options);
+  if (listDefault.error) return res.status(400).json({ message: listDefault.error });
+
   const [result] = await db.query(
     'INSERT INTO asset_type_attributes (asset_type_id, name, attr_type, default_value) VALUES (?, ?, ?, ?)',
-    [req.params.id, name, attr_type, default_value || null]
+    [req.params.id, name, attr_type, listDefault.value]
   );
   const attrId = result.insertId;
 
@@ -435,7 +455,7 @@ router.post('/:id/attributes', requireModify('asset_type'), async (req, res) => 
     }
   }
 
-  await ensureAttributeValueRows(req.params.id, attrId, default_value);
+  await ensureAttributeValueRows(req.params.id, attrId, listDefault.value);
 
   res.status(201).json({ id: attrId, name, attr_type });
 });
@@ -456,10 +476,13 @@ router.put('/:typeId/attributes/:attrId', requireModify('asset_type'), async (re
   if (dup.length)
     return res.status(400).json({ message: `An attribute with the exact name "${name}" already exists for this asset type` });
 
+  const listDefault = canonicalListDefault(attr_type, default_value, list_options);
+  if (listDefault.error) return res.status(400).json({ message: listDefault.error });
+
   const before = await loadAttributeSnapshot(req.params.attrId);
   await db.query(
     'UPDATE asset_type_attributes SET name = ?, attr_type = ?, default_value = ? WHERE id = ? AND asset_type_id = ?',
-    [name, attr_type, default_value || null, req.params.attrId, req.params.typeId]
+    [name, attr_type, listDefault.value, req.params.attrId, req.params.typeId]
   );
   if (attr_type === 'list') {
     await db.query('DELETE FROM attribute_list_options WHERE attribute_id = ?', [req.params.attrId]);

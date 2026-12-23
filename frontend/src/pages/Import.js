@@ -105,8 +105,8 @@ const SAMPLE_CONFIG = {
       { label: 'Warranty', required: false },
       { label: 'Brand', required: false },
     ],
-    // For List type in the mapper, put comma-separated options in the cell (e.g. yes,no).
-    exampleRow: ['Laptop', 'IT Equipment', 'Company laptops', 'yes,no', 'Dell,HP,Lenovo'],
+    // List cells: comma-separated options, and optional default after | (e.g. yes,no | yes).
+    exampleRow: ['Laptop', 'IT Equipment', 'Company laptops', 'yes,no | yes', 'Dell,HP,Lenovo | Dell'],
   },
   locations: {
     headers: [
@@ -897,6 +897,11 @@ function ImportWizard({ title, fields, endpoint }) {
               mapping={mapping} attrMapping={attrMapping} attrTypes={attrTypes}
               onMappingChange={setMapping} onAttrMappingChange={setAttrMapping} onAttrTypeChange={setAttrTypes}
             />
+            {Object.values(attrTypes).includes('list') && (
+              <p style={{ fontSize: 12, color: '#64748b', margin: '0 0 12px' }}>
+                List attributes: comma-separated options, and an optional default after |. Example: yes,no | yes
+              </p>
+            )}
             <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
               <button className="btn btn-secondary" onClick={reset} disabled={loading}>Back</button>
               <button className="btn btn-primary" onClick={handlePreviewClick} disabled={loading}>

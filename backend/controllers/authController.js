@@ -10,6 +10,11 @@ const {
 } = require('../helpers/jwt');
 const refreshTokenService = require('../services/refreshTokenService');
 const {
+  readDeviceUid,
+  isHandheldLicensed,
+  notLicensedPayload,
+} = require('../lib/handheldLicense');
+const {
   getLockStatus,
   recordFailure,
   clearFailures,
@@ -47,30 +52,10 @@ const AUTH_USER_SELECT = `
   asset_privileges, asset_can_modify, asset_can_delete
 `;
 
-function asBool(v) {
-  return v === 1 || v === true || v === '1';
-}
-
 /** Public user fields returned after login and /auth/me. */
-function toAuthUser(user) {
-  return {
-    id: user.id,
-    username: user.username,
-    email: user.email,
-    profile_type: user.profile_type,
-    location_privileges: user.location_privileges,
-    location_can_modify: asBool(user.location_can_modify),
-    location_can_delete: asBool(user.location_can_delete),
-    location_type_privileges: user.location_type_privileges,
-    location_type_can_modify: asBool(user.location_type_can_modify),
-    location_type_can_delete: asBool(user.location_type_can_delete),
-    asset_type_privileges: user.asset_type_privileges,
-    asset_type_can_modify: asBool(user.asset_type_can_modify),
-    asset_type_can_delete: asBool(user.asset_type_can_delete),
-    asset_privileges: user.asset_privileges,
-    asset_can_modify: asBool(user.asset_can_modify),
-    asset_can_delete: asBool(user.asset_can_delete),
-  };
+async function toAuthUser(user) {
+  const { toSessionUser } = require('../lib/userAuthz');
+  return toSessionUser(user);
 }
 
 /**
@@ -169,7 +154,7 @@ async function login(req, res) {
   return res.json({
     status: true,
     message: 'Login successful',
-    user: toAuthUser(user),
+    user: await toAuthUser(user),
     accessToken,
     refreshToken,
   });
@@ -178,7 +163,7 @@ async function login(req, res) {
 /** Active registered handheld device by name (case-sensitive, trimmed), or null. */
 async function findRegisteredDeviceByName(deviceName) {
   const [rows] = await db.query(
-    `SELECT id, name, platform, license_issued_at FROM handheld_devices
+    `SELECT id, name, platform, device_uid, license_issued_at, license_expires_at FROM handheld_devices
      WHERE BINARY TRIM(name) = BINARY ? AND is_active = 1 LIMIT 1`,
     [deviceName]
   );
@@ -188,7 +173,7 @@ async function findRegisteredDeviceByName(deviceName) {
 /** Active registered handheld device by id, or null. */
 async function findRegisteredDeviceById(deviceId) {
   const [rows] = await db.query(
-    'SELECT id, name, platform, license_issued_at FROM handheld_devices WHERE id = ? AND is_active = 1 LIMIT 1',
+    'SELECT id, name, platform, device_uid, license_issued_at, license_expires_at FROM handheld_devices WHERE id = ? AND is_active = 1 LIMIT 1',
     [deviceId]
   );
   return rows[0] || null;
@@ -265,7 +250,31 @@ async function mobileLogin(req, res) {
     return deviceNotRegistered(res);
   }
 
-  if (!device.license_issued_at) {
+  const deviceUid = readDeviceUid(req.body || {});
+  if (device.device_uid) {
+    if (!deviceUid) {
+      return res.status(400).json({
+        status: false,
+        message: 'deviceId is required',
+      });
+    }
+    if (deviceUid !== device.device_uid) {
+      await audit.log(
+        'Login Failure',
+        'Login Failure',
+        `User ${username} mobile login failed — device id does not match "${deviceName}"`,
+        username,
+        user.id
+      );
+      return res.status(403).json({
+        status: false,
+        code: 'DEVICE_ID_MISMATCH',
+        message: 'This device id does not match the registered handheld',
+      });
+    }
+  }
+
+  if (!isHandheldLicensed(device)) {
     await audit.log(
       'Login Failure',
       'Login Failure',
@@ -273,11 +282,7 @@ async function mobileLogin(req, res) {
       username,
       user.id
     );
-    return res.status(403).json({
-      status: false,
-      code: 'DEVICE_NOT_LICENSED',
-      message: 'This handheld device does not have a license. Ask a Super Administrator to issue one.',
-    });
+    return res.status(403).json(notLicensedPayload(device));
   }
 
   const accessToken = generateAccessToken(user, device);
@@ -305,13 +310,14 @@ async function mobileLogin(req, res) {
   return res.json({
     status: true,
     message: 'Login successful',
-    user: toAuthUser(user),
+    user: await toAuthUser(user),
     device: {
       id: device.id,
       name: device.name,
       platform: device.platform,
       licensed: true,
       license_issued_at: device.license_issued_at,
+      license_expires_at: device.license_expires_at || null,
     },
     license: licenseMeta,
     accessToken,
@@ -376,13 +382,9 @@ async function refreshToken(req, res) {
       await refreshTokenService.revokeById(session.id);
       return deviceNotRegistered(res);
     }
-    if (!device.license_issued_at) {
+    if (!isHandheldLicensed(device)) {
       await refreshTokenService.revokeById(session.id);
-      return res.status(403).json({
-        status: false,
-        code: 'DEVICE_NOT_LICENSED',
-        message: 'This handheld device does not have a license. Ask a Super Administrator to issue one.',
-      });
+      return res.status(403).json(notLicensedPayload(device));
     }
   }
 
@@ -482,7 +484,7 @@ async function me(req, res) {
     return res.status(401).json({ status: false, message: 'User not found' });
   }
 
-  return res.json({ status: true, user: toAuthUser(rows[0]) });
+  return res.json({ status: true, user: await toAuthUser(rows[0]) });
 }
 
 /**

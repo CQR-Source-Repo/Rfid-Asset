@@ -18,7 +18,7 @@ const {
   shouldLogRfidTagMovement,
   insertRfidTagMovement,
 } = require("../lib/rfidMovements");
-const { assertCanCreateAssets, ASSET_LICENSE_LIMIT } = require("../lib/siteLicense");
+const { assertCanCreateAssets, isTaggedRfid, taggedSlotsNeeded, ASSET_LICENSE_LIMIT } = require("../lib/siteLicense");
 const {
   resolveAssetImageOnCreate,
   resolveAssetImageOnUpdate,
@@ -512,6 +512,15 @@ router.post(
       }
 
       await withTransaction(db, async (conn) => {
+        if (taggedSlotsNeeded(asset.rfid_tag, rfid) > 0) {
+          const licenseErr = await assertCanCreateAssets(1, conn);
+          if (licenseErr) {
+            const err = new SyncError(licenseErr.body.message);
+            err.code = ASSET_LICENSE_LIMIT;
+            err.status = licenseErr.status;
+            throw err;
+          }
+        }
         await conn.query(
           `UPDATE assets SET rfid_tag = ?, asset_inventory_status = 'in_inventory', updated_at = CURRENT_TIMESTAMP
          WHERE id = ?`,
@@ -544,6 +553,12 @@ router.post(
       );
       res.json(await fetchMobileAsset(req, asset.id));
     } catch (err) {
+      if (err instanceof SyncError && err.code === ASSET_LICENSE_LIMIT) {
+        return res.status(err.status || 403).json({
+          message: err.message,
+          code: err.code,
+        });
+      }
       if (err.code === "ER_DUP_ENTRY")
         return res
           .status(409)
@@ -852,12 +867,14 @@ async function createSyncedAsset(req, item, f, attrCache) {
   );
 
   return withTransaction(db, async (conn) => {
-    const licenseErr = await assertCanCreateAssets(1, conn);
-    if (licenseErr) {
-      const err = new SyncError(licenseErr.body.message);
-      err.code = ASSET_LICENSE_LIMIT;
-      err.status = licenseErr.status;
-      throw err;
+    if (isTaggedRfid(f.rfid)) {
+      const licenseErr = await assertCanCreateAssets(1, conn);
+      if (licenseErr) {
+        const err = new SyncError(licenseErr.body.message);
+        err.code = ASSET_LICENSE_LIMIT;
+        err.status = licenseErr.status;
+        throw err;
+      }
     }
     const [result] = await conn.query(
       `INSERT INTO assets (asset_code, rfid_tag, name, asset_type_id, current_location_id,
@@ -964,6 +981,15 @@ async function updateSyncedAsset(req, item, f, existing, attrCache) {
   });
 
   await withTransaction(db, async (conn) => {
+    if (taggedSlotsNeeded(existing.rfid_tag, next.rfid) > 0) {
+      const licenseErr = await assertCanCreateAssets(1, conn);
+      if (licenseErr) {
+        const err = new SyncError(licenseErr.body.message);
+        err.code = ASSET_LICENSE_LIMIT;
+        err.status = licenseErr.status;
+        throw err;
+      }
+    }
     await conn.query(
       `UPDATE assets SET asset_code = ?, name = ?, asset_type_id = ?, current_location_id = ?,
          rfid_tag = ?, description = ?, asset_inventory_status = ?, image_url = ?, is_custom_image = ?,

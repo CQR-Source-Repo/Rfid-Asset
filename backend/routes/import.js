@@ -32,9 +32,11 @@ const {
   slimLocationPreviewRow,
   slimAssetTypePreviewRow,
   withTransaction,
-  parseListOptionValues,
+  parseListAttributeCell,
+  listAttributeCellErrors,
   mergeListOptionValues,
   ensureAttributeListOptions,
+  applyListAttributeDefault,
 } = require('../lib/importHelpers');
 const {
   normalizeName,
@@ -45,11 +47,11 @@ const {
   loadLocationRows,
   withLocationNameLock,
 } = require('../services/locationNameService');
-const { requireModify } = require('../middleware/requireAuthz');
-const authorizeRoles = require('../middleware/authorizeRoles');
+const { requireModify, requireTab, requirePermission } = require('../middleware/requireAuthz');
 
-// Import Manager is admin / super_admin only (W-NAV-004)
-router.use(authorizeRoles('super_admin', 'admin'));
+// Import Manager follows the role tab and import permission.
+router.use(requireTab('import'));
+router.use(requirePermission('import_run'));
 
 const VALID_ASSET_STATUSES = new Set(['active', 'inactive', 'maintenance']);
 
@@ -180,6 +182,7 @@ async function bulkEnsureTypeAttributes(conn, rows, typeNameMap) {
   );
   const pending = new Map();
   const listOptionsByKey = new Map();
+  const listDefaultsByKey = new Map();
 
   for (const row of rows) {
     if (!row.asset_type?.trim() || !row.attrTypes) continue;
@@ -192,12 +195,16 @@ async function bulkEnsureTypeAttributes(conn, rows, typeNameMap) {
         pending.set(key, { typeId: type.id, attrName, attrType: resolvedType });
       }
       if (resolvedType === 'list') {
-        const cellOpts = parseListOptionValues(row.attributes?.[attrName]);
-        if (cellOpts.length) {
+        const parsed = parseListAttributeCell(row.attributes?.[attrName]);
+        if (parsed.error) continue;
+        if (parsed.options.length) {
           listOptionsByKey.set(
             key,
-            mergeListOptionValues(listOptionsByKey.get(key) || [], cellOpts)
+            mergeListOptionValues(listOptionsByKey.get(key) || [], parsed.options)
           );
+        }
+        if (parsed.defaultValue && !listDefaultsByKey.has(key)) {
+          listDefaultsByKey.set(key, parsed.defaultValue);
         }
       }
     }
@@ -215,11 +222,11 @@ async function bulkEnsureTypeAttributes(conn, rows, typeNameMap) {
     }
   }
 
-  if (!listOptionsByKey.size) return;
+  if (!listOptionsByKey.size && !listDefaultsByKey.size) return;
 
   const typeIds = [
     ...new Set(
-      [...listOptionsByKey.keys()].map((k) => Number(String(k).split(':')[0])).filter(Boolean)
+      [...listOptionsByKey.keys(), ...listDefaultsByKey.keys()].map((k) => Number(String(k).split(':')[0])).filter(Boolean)
     ),
   ];
   if (!typeIds.length) return;
@@ -237,6 +244,11 @@ async function bulkEnsureTypeAttributes(conn, rows, typeNameMap) {
     const meta = attrIdByKey.get(key);
     if (!meta?.id || meta.attr_type !== 'list') continue;
     await ensureAttributeListOptions(conn, meta.id, options);
+  }
+  for (const [key, defaultValue] of listDefaultsByKey) {
+    const meta = attrIdByKey.get(key);
+    if (!meta?.id || meta.attr_type !== 'list') continue;
+    await applyListAttributeDefault(conn, meta.id, defaultValue);
   }
 }
 
@@ -307,6 +319,11 @@ function validateAssetImportRow(row, ctx) {
         ? attrTypeMap.get(`${typeMatch.id}:${attrName.trim().toLowerCase()}`)
         : null;
       const attrType = dbType || row.attrTypes?.[attrName];
+      if (attrType === 'list') {
+        const parsed = parseListAttributeCell(rawVal);
+        if (parsed.error) errors.push(`${attrName}: ${parsed.error}`);
+        continue;
+      }
       if (attrType !== 'date') continue;
       const normalized = normalizeImportDate(rawVal);
       if (normalized) attributes[attrName] = normalized;
@@ -436,17 +453,29 @@ function normalizeAssetTypeAttributeDefs(row) {
         const explicitOptions = Array.isArray(attr?.list_options)
           ? mergeListOptionValues(attr.list_options)
           : [];
+        const listCell = attr?.value != null && String(attr.value).trim() !== ''
+          ? attr.value
+          : (explicitOptions.length ? '' : rawDefault);
+        const parsedList = type === 'list' ? parseListAttributeCell(listCell) : null;
         const list_options =
           type === 'list'
-            ? mergeListOptionValues(explicitOptions, parseListOptionValues(rawDefault))
+            ? mergeListOptionValues(explicitOptions, parsedList.options)
             : [];
+        let listDefault = null;
+        if (type === 'list') {
+          const explicitDefault = attr?.default_value != null ? String(attr.default_value).trim() : '';
+          const wanted = explicitDefault || parsedList.defaultValue;
+          if (wanted) {
+            listDefault = list_options.find((option) => option.toLowerCase() === wanted.toLowerCase()) || null;
+          }
+        }
         return {
           name,
           type,
-          // List cells carry option definitions (yes,no), not a scalar default.
           default_value:
-            type === 'list' ? null : coerceAttrDefaultValue(rawDefault, type),
+            type === 'list' ? listDefault : coerceAttrDefaultValue(rawDefault, type),
           list_options,
+          list_error: type === 'list' ? parsedList.error : null,
         };
       })
       .filter(Boolean);
@@ -461,13 +490,14 @@ function normalizeAssetTypeAttributeDefs(row) {
       if (!trimmed) return null;
       const type = types[name] || 'string';
       const rawDefault = values[name];
-      const list_options = type === 'list' ? parseListOptionValues(rawDefault) : [];
+      const parsedList = type === 'list' ? parseListAttributeCell(rawDefault) : null;
       return {
         name: trimmed,
         type,
         default_value:
-          type === 'list' ? null : coerceAttrDefaultValue(rawDefault, type),
-        list_options,
+          type === 'list' ? parsedList.defaultValue : coerceAttrDefaultValue(rawDefault, type),
+        list_options: type === 'list' ? parsedList.options : [],
+        list_error: type === 'list' ? parsedList.error : null,
       };
     })
     .filter(Boolean);
@@ -535,10 +565,10 @@ async function bulkUpsertTypeAttributes(conn, jobs) {
           id: existingId,
           attr_type: attrType,
           default_value: attr.default_value,
-          hasDefault: attrType !== 'list' && attr.default_value != null,
+          hasDefault: attr.default_value != null,
         });
       } else if (!existingId) {
-        toInsert.push([tid, attr.name, attrType, attrType === 'list' ? null : attr.default_value]);
+        toInsert.push([tid, attr.name, attrType, attr.default_value]);
         existingByKey.set(key, true);
       }
     }
@@ -595,6 +625,7 @@ function buildAssetTypePreviewRows(rows, existing) {
     if (!name) errors.push('Asset type name is required');
 
     const existingMatch = findInNameMap(name, nameMap);
+    errors.push(...listAttributeCellErrors(row.attributes, row.attrTypes));
 
     let parentMatch = null;
     let parentFix = null;

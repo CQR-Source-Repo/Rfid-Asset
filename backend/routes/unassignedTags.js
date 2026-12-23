@@ -6,6 +6,7 @@ const { assertAssetInScope } = require('../lib/userAuthz');
 const { requireModify } = require('../middleware/requireAuthz');
 const { shouldLogRfidTagMovement, insertRfidTagMovement } = require('../lib/rfidMovements');
 const { withTransaction } = require('../lib/importHelpers');
+const { assertCanCreateAssets } = require('../lib/siteLicense');
 const { isoSql } = require('../lib/rfidTime');
 
 // last_seen_at is local time (DATETIME(3)); returned as ISO 8601 with the local offset.
@@ -125,6 +126,11 @@ router.post('/:id/assign', requireModify('asset'), async (req, res, next) => {
         return { status: 409, message: `Asset "${asset.name}" already has an RFID tag` };
       }
 
+      const licenseErr = await assertCanCreateAssets(1, conn);
+      if (licenseErr) {
+        return { status: licenseErr.status, message: licenseErr.body.message, code: licenseErr.body.code, body: licenseErr.body };
+      }
+
       const [dup] = await conn.query(
         'SELECT id, name FROM assets WHERE rfid_tag = ? AND id != ? LIMIT 1',
         [tagValue, assetId]
@@ -145,7 +151,9 @@ router.post('/:id/assign', requireModify('asset'), async (req, res, next) => {
       return { asset, tagValue };
     });
 
-    if (result.status) return res.status(result.status).json({ message: result.message });
+    if (result.status) {
+      return res.status(result.status).json(result.body || { message: result.message, code: result.code });
+    }
 
     await audit.log(
       'Asset',

@@ -13,31 +13,34 @@ const {
 const { requireUserAdmin } = require('../middleware/requireAuthz');
 const { validateAndNormalizeAssetPrivileges } = require('../lib/assetPrivilegeValidation');
 const { validatePasswordStrength } = require('../lib/passwordPolicy');
-
-function asBool(v) {
-  return v === 1 || v === true || v === '1';
-}
+const { canManageUsers, toSessionUser } = require('../lib/userAuthz');
+const { getRoleById, getRoleByKey, flagsFromPermissions, accessFromRole, profileTypeForRole } = require('../lib/roles');
 
 /** Match /auth/me / login user shape so the client can refresh session after role change. */
-function toAuthUser(user) {
+async function toAuthUser(user) {
+  const session = await toSessionUser(user);
   return {
-    id: user.id,
-    username: user.username,
-    email: user.email,
-    profile_type: user.profile_type,
-    location_privileges: user.location_privileges,
-    location_can_modify: asBool(user.location_can_modify),
-    location_can_delete: asBool(user.location_can_delete),
-    location_type_privileges: user.location_type_privileges,
-    location_type_can_modify: asBool(user.location_type_can_modify),
-    location_type_can_delete: asBool(user.location_type_can_delete),
-    asset_type_privileges: user.asset_type_privileges,
-    asset_type_can_modify: asBool(user.asset_type_can_modify),
-    asset_type_can_delete: asBool(user.asset_type_can_delete),
-    asset_privileges: user.asset_privileges,
-    asset_can_modify: asBool(user.asset_can_modify),
-    asset_can_delete: asBool(user.asset_can_delete),
+    ...session,
+    created_at: user.created_at,
+    last_logged_at: user.last_logged_at,
   };
+}
+
+async function resolveAssignedRole(roleId, profileType) {
+  if (roleId) {
+    const role = await getRoleById(roleId);
+    if (!role) return { error: 'Role not found' };
+    return { role };
+  }
+  const key = profileType === 'super_admin' ? 'super_admin' : profileType === 'admin' ? 'admin' : 'normal';
+  const role = await getRoleByKey(key);
+  if (!role) return { error: 'Roles are not configured. Run migration 046_roles.js' };
+  return { role };
+}
+
+function canAssignRole(authz, role) {
+  if (!role?.is_super_admin) return true;
+  return Boolean(authz?.isSuperAdmin);
 }
 
 async function assetPrivilegesToJson(raw) {
@@ -47,7 +50,7 @@ async function assetPrivilegesToJson(raw) {
 }
 
 const SELECT_COLS = `
-  u.id, u.username, u.email, u.profile_type,
+  u.id, u.username, u.email, u.profile_type, u.role_id,
   u.location_privileges, u.location_can_modify, u.location_can_delete,
   u.location_type_privileges, u.location_type_can_modify, u.location_type_can_delete,
   u.asset_type_privileges, u.asset_type_can_modify, u.asset_type_can_delete,
@@ -56,30 +59,51 @@ const SELECT_COLS = `
   (SELECT MAX(ll.logged_in_at) FROM login_logs ll WHERE ll.user_id = u.id) AS last_logged_at
 `;
 
-// router.use(requireUserAdmin);
-
-// GET all users
-router.get('/', async (req, res) => {
-  const [rows] = await db.query(`SELECT ${SELECT_COLS} FROM users u ORDER BY u.username`);
-  res.json(rows);
+// GET all users. Managers see everyone; others see only themselves.
+router.get('/', async (req, res, next) => {
+  try {
+    const manage = canManageUsers(req.authz);
+    const [rows] = manage
+      ? await db.query(`SELECT ${SELECT_COLS} FROM users u ORDER BY u.username`)
+      : await db.query(`SELECT ${SELECT_COLS} FROM users u WHERE u.id = ?`, [req.user.id]);
+    res.json(await Promise.all(rows.map((row) => toAuthUser(row))));
+  } catch (err) {
+    next(err);
+  }
 });
 
 // GET single user
-router.get('/:id', async (req, res) => {
-  const [rows] = await db.query(`SELECT ${SELECT_COLS} FROM users u WHERE u.id = ?`, [req.params.id]);
-  if (!rows.length) return res.status(404).json({ message: 'Not found' });
-  res.json(rows[0]);
+router.get('/:id', async (req, res, next) => {
+  try {
+    const requestedId = Number(req.params.id);
+    if (!canManageUsers(req.authz) && requestedId !== Number(req.user?.id)) {
+      return res.status(403).json({ message: 'You do not have permission to view this user' });
+    }
+    const [rows] = await db.query(`SELECT ${SELECT_COLS} FROM users u WHERE u.id = ?`, [requestedId]);
+    if (!rows.length) return res.status(404).json({ message: 'Not found' });
+    res.json(await toAuthUser(rows[0]));
+  } catch (err) {
+    next(err);
+  }
 });
 
 // POST create user
-router.post('/', async (req, res) => {
+router.post('/', requireUserAdmin, async (req, res) => {
   const {
-    username, email, password, profile_type,
-    location_privileges, location_can_modify, location_can_delete,
-    location_type_privileges, location_type_can_modify, location_type_can_delete,
-    asset_type_privileges, asset_type_can_modify, asset_type_can_delete,
-    asset_privileges, asset_can_modify, asset_can_delete,
+    username, email, password, profile_type, role_id,
+    location_privileges,
+    location_type_privileges,
+    asset_type_privileges,
+    asset_privileges,
   } = req.body;
+
+  const assigned = await resolveAssignedRole(role_id, profile_type || 'admin');
+  if (assigned.error) return res.status(400).json({ status: false, message: assigned.error });
+  if (!canAssignRole(req.authz, assigned.role)) {
+    return res.status(403).json({ status: false, message: 'Only a Super Administrator can assign the Super Administrator role' });
+  }
+  const roleFlags = flagsFromPermissions(accessFromRole(assigned.role).permissions, Boolean(assigned.role.is_super_admin));
+  const assignedProfile = profileTypeForRole(assigned.role);
 
   if (!username || !password)
     return res.status(400).json({ status: false, message: 'Username and password are required' });
@@ -105,29 +129,29 @@ router.post('/', async (req, res) => {
   try {
     const [result] = await db.query(
       `INSERT INTO users (
-        username, email, password_hash, profile_type,
+        username, email, password_hash, profile_type, role_id,
         location_privileges, location_can_modify, location_can_delete,
         location_type_privileges, location_type_can_modify, location_type_can_delete,
         asset_type_privileges, asset_type_can_modify, asset_type_can_delete,
         asset_privileges, asset_can_modify, asset_can_delete
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
-        username, email || null, password_hash, profile_type || 'admin',
+        username, email || null, password_hash, assignedProfile, assigned.role.id,
         location_privileges      ? JSON.stringify(location_privileges)      : null,
-        location_can_modify      !== false ? 1 : 0,
-        location_can_delete      !== false ? 1 : 0,
+        roleFlags.location_can_modify ? 1 : 0,
+        roleFlags.location_can_delete ? 1 : 0,
         location_type_privileges ? JSON.stringify(location_type_privileges) : null,
-        location_type_can_modify !== false ? 1 : 0,
-        location_type_can_delete !== false ? 1 : 0,
+        roleFlags.location_type_can_modify ? 1 : 0,
+        roleFlags.location_type_can_delete ? 1 : 0,
         asset_type_privileges    ? JSON.stringify(asset_type_privileges)    : null,
-        asset_type_can_modify    !== false ? 1 : 0,
-        asset_type_can_delete    !== false ? 1 : 0,
+        roleFlags.asset_type_can_modify ? 1 : 0,
+        roleFlags.asset_type_can_delete ? 1 : 0,
         assetPrivResolved.json,
-        asset_can_modify         !== false ? 1 : 0,
-        asset_can_delete         !== false ? 1 : 0,
+        roleFlags.asset_can_modify ? 1 : 0,
+        roleFlags.asset_can_delete ? 1 : 0,
       ]
     );
-    await audit.log('User', 'Added', `User "${username}" (${profile_type || 'admin'}) was created`, req.auditUser, req.auditUserId);
+    await audit.log('User', 'Added', `User "${username}" (${assigned.role.name}) was created`, req.auditUser, req.auditUserId);
     res.status(201).json({ id: result.insertId });
   } catch (e) {
     if (e.code === 'ER_DUP_ENTRY') {
@@ -138,14 +162,22 @@ router.post('/', async (req, res) => {
 });
 
 // PUT update user
-router.put('/:id', async (req, res) => {
+router.put('/:id', requireUserAdmin, async (req, res) => {
   const {
-    username, email, password, profile_type,
-    location_privileges, location_can_modify, location_can_delete,
-    location_type_privileges, location_type_can_modify, location_type_can_delete,
-    asset_type_privileges, asset_type_can_modify, asset_type_can_delete,
-    asset_privileges, asset_can_modify, asset_can_delete,
+    username, email, password, profile_type, role_id,
+    location_privileges,
+    location_type_privileges,
+    asset_type_privileges,
+    asset_privileges,
   } = req.body;
+
+  const assigned = await resolveAssignedRole(role_id, profile_type);
+  if (assigned.error) return res.status(400).json({ status: false, message: assigned.error });
+  if (!canAssignRole(req.authz, assigned.role)) {
+    return res.status(403).json({ status: false, message: 'Only a Super Administrator can assign the Super Administrator role' });
+  }
+  const roleFlags = flagsFromPermissions(accessFromRole(assigned.role).permissions, Boolean(assigned.role.is_super_admin));
+  const assignedProfile = profileTypeForRole(assigned.role);
 
   // Email validation
   if (!email || !email.toString().trim())
@@ -167,23 +199,23 @@ router.put('/:id', async (req, res) => {
 
   const privCols = [
     ['location_privileges',      location_privileges      ? JSON.stringify(location_privileges)      : null],
-    ['location_can_modify',      location_can_modify      ? 1 : 0],
-    ['location_can_delete',      location_can_delete      ? 1 : 0],
+    ['location_can_modify',      roleFlags.location_can_modify ? 1 : 0],
+    ['location_can_delete',      roleFlags.location_can_delete ? 1 : 0],
     ['location_type_privileges', location_type_privileges ? JSON.stringify(location_type_privileges) : null],
-    ['location_type_can_modify', location_type_can_modify ? 1 : 0],
-    ['location_type_can_delete', location_type_can_delete ? 1 : 0],
+    ['location_type_can_modify', roleFlags.location_type_can_modify ? 1 : 0],
+    ['location_type_can_delete', roleFlags.location_type_can_delete ? 1 : 0],
     ['asset_type_privileges',    asset_type_privileges    ? JSON.stringify(asset_type_privileges)    : null],
-    ['asset_type_can_modify',    asset_type_can_modify    ? 1 : 0],
-    ['asset_type_can_delete',    asset_type_can_delete    ? 1 : 0],
+    ['asset_type_can_modify',    roleFlags.asset_type_can_modify ? 1 : 0],
+    ['asset_type_can_delete',    roleFlags.asset_type_can_delete ? 1 : 0],
     ['asset_privileges',         assetPrivResolved.json],
-    ['asset_can_modify',         asset_can_modify         ? 1 : 0],
-    ['asset_can_delete',         asset_can_delete         ? 1 : 0],
+    ['asset_can_modify',         roleFlags.asset_can_modify ? 1 : 0],
+    ['asset_can_delete',         roleFlags.asset_can_delete ? 1 : 0],
   ];
 
   try {
     const userId = Number(req.params.id);
     const [[before]] = await db.query(
-      'SELECT profile_type FROM users WHERE id = ? LIMIT 1',
+      'SELECT profile_type, role_id FROM users WHERE id = ? LIMIT 1',
       [userId]
     );
     if (!before) {
@@ -192,31 +224,40 @@ router.put('/:id', async (req, res) => {
 
     const isSelf = Number(req.user?.id) === userId;
     // Do not allow lowering / changing your own role from this form (W-USR-019)
-    if (isSelf && String(before.profile_type || '') !== String(profile_type || '')) {
+    if (isSelf && Number(before.role_id) !== Number(assigned.role.id)) {
       return res.status(400).json({
         status: false,
-        message: 'You cannot change your own profile type. Ask another Super Administrator.',
+        message: 'You cannot change your own role. Ask another Super Administrator.',
       });
+    }
+
+    if (before.profile_type === 'super_admin' && assignedProfile !== 'super_admin') {
+      const [[{ count }]] = await db.query(
+        "SELECT COUNT(*) AS count FROM users WHERE profile_type = 'super_admin' OR role_id IN (SELECT id FROM roles WHERE is_super_admin = 1)"
+      );
+      if (Number(count) <= 1) {
+        return res.status(400).json({ status: false, message: 'At least one Super Administrator must remain' });
+      }
     }
 
     if (password) {
       const password_hash = await bcrypt.hash(password, 10);
       await db.query(
-        `UPDATE users SET username=?, email=?, password_hash=?, profile_type=?,
+        `UPDATE users SET username=?, email=?, password_hash=?, profile_type=?, role_id=?,
           ${privCols.map(([c]) => `${c}=?`).join(', ')}
          WHERE id=?`,
-        [username, email || null, password_hash, profile_type, ...privCols.map(([, v]) => v), userId]
+        [username, email || null, password_hash, assignedProfile, assigned.role.id, ...privCols.map(([, v]) => v), userId]
       );
     } else {
       await db.query(
-        `UPDATE users SET username=?, email=?, profile_type=?,
+        `UPDATE users SET username=?, email=?, profile_type=?, role_id=?,
           ${privCols.map(([c]) => `${c}=?`).join(', ')}
          WHERE id=?`,
-        [username, email || null, profile_type, ...privCols.map(([, v]) => v), userId]
+        [username, email || null, assignedProfile, assigned.role.id, ...privCols.map(([, v]) => v), userId]
       );
     }
 
-    const roleChanged = String(before.profile_type || '') !== String(profile_type || '');
+    const roleChanged = Number(before.role_id) !== Number(assigned.role.id);
     // Role / privilege changes must invalidate JWTs that still carry the old profile_type.
     if (roleChanged) {
       await refreshTokenService.revokeAllForUser(userId);
@@ -226,14 +267,14 @@ router.put('/:id', async (req, res) => {
       'User',
       'Modified',
       roleChanged
-        ? `User "${username}" was updated (role ${before.profile_type} → ${profile_type})`
+        ? `User "${username}" was updated (role changed to ${assigned.role.name})`
         : `User "${username}" was updated`,
       req.auditUser,
       req.auditUserId
     );
 
     const [freshRows] = await db.query(
-      `SELECT id, username, email, profile_type,
+      `SELECT id, username, email, profile_type, role_id,
         location_privileges, location_can_modify, location_can_delete,
         location_type_privileges, location_type_can_modify, location_type_can_delete,
         asset_type_privileges, asset_type_can_modify, asset_type_can_delete,
@@ -241,7 +282,7 @@ router.put('/:id', async (req, res) => {
        FROM users WHERE id = ? LIMIT 1`,
       [userId]
     );
-    const freshUser = freshRows[0] ? toAuthUser(freshRows[0]) : null;
+    const freshUser = freshRows[0] ? await toAuthUser(freshRows[0]) : null;
 
     const payload = {
       message: 'Updated',
@@ -272,7 +313,7 @@ router.put('/:id', async (req, res) => {
 });
 
 // BULK DELETE users
-router.delete('/bulk', async (req, res, next) => {
+router.delete('/bulk', requireUserAdmin, async (req, res, next) => {
   try {
     const { ids } = req.body;
     if (!Array.isArray(ids) || !ids.length)
@@ -298,7 +339,7 @@ router.delete('/bulk', async (req, res, next) => {
 });
 
 // DELETE user
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', requireUserAdmin, async (req, res) => {
   if (Number(req.user?.id) === Number(req.params.id)) {
     return res.status(400).json({ message: 'You cannot delete your own account' });
   }

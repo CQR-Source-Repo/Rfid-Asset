@@ -18,9 +18,7 @@ const {
   parseReaderSaveBody,
   rebuildAntennas,
 } = require('../lib/readers');
-const authorizeRoles = require('../middleware/authorizeRoles');
-const { assertCanIssueFixed, withLicenseLock } = require('../lib/siteLicense');
-
+const { requirePermission } = require('../middleware/requireAuthz');
 function throwIfInvalid(parsed) {
   if (parsed.error) throw validationError(parsed.error, parsed.field);
   return parsed.data;
@@ -144,6 +142,38 @@ router.put('/:id', async (req, res) => {
   ok(res, 'Reader updated', await getReaderWithAntennas(id));
 });
 
+function bulkIds(raw) {
+  if (!Array.isArray(raw) || !raw.length) return null;
+  const ids = [...new Set(raw.map((id) => parseInt(id, 10)).filter((id) => Number.isInteger(id) && id > 0))];
+  return ids.length ? ids : null;
+}
+
+// DELETE /api/readers/bulk — one DELETE for every selected reader
+router.delete('/bulk', async (req, res) => {
+  const ids = bulkIds(req.body?.ids);
+  if (!ids) throw validationError('ids array is required', 'ids');
+
+  const placeholders = ids.map(() => '?').join(',');
+  const [rows] = await db.query(
+    `SELECT id, name FROM readers WHERE id IN (${placeholders})`,
+    ids
+  );
+  if (!rows.length) throw notFound('Reader not found');
+
+  await db.query(`DELETE FROM readers WHERE id IN (${placeholders})`, ids);
+  const names = rows.map((row) => row.name);
+  await audit.log(
+    'Settings',
+    'Deleted',
+    names.length === 1
+      ? `Reader "${names[0]}" was deleted`
+      : `${names.length} readers were deleted: ${names.join(', ')}`,
+    req.auditUser,
+    req.auditUserId
+  );
+  ok(res, `${rows.length} reader(s) deleted`, { deleted: rows.length, names });
+});
+
 // DELETE /api/readers/:id â€” antennas and floor placements cascade; tag history is kept
 router.delete('/:id', async (req, res) => {
   const existing = await requireReader(req.params.id);
@@ -153,28 +183,15 @@ router.delete('/:id', async (req, res) => {
 });
 
 /** Issue fixed-reader license slot (Super Admin) */
-router.post('/:id/license', authorizeRoles('super_admin'), async (req, res) => {
+router.post('/:id/license', requirePermission('license_issue'), async (req, res) => {
   const existing = await requireReader(req.params.id);
   if (existing.license_issued_at) {
     return ok(res, 'Already licensed', await getReaderWithAntennas(existing.id));
   }
-  try {
-    await withLicenseLock(async (conn) => {
-      const slotErr = await assertCanIssueFixed(conn);
-      if (slotErr) {
-        const e = new Error(slotErr.body?.message || 'Fixed slots full');
-        e.slotErr = slotErr;
-        throw e;
-      }
-      await conn.query(
-        'UPDATE readers SET license_issued_at = CURRENT_TIMESTAMP WHERE id = ?',
-        [existing.id]
-      );
-    });
-  } catch (e) {
-    if (e.slotErr) return res.status(e.slotErr.status).json(e.slotErr.body);
-    throw e;
-  }
+  await db.query(
+    'UPDATE readers SET license_issued_at = CURRENT_TIMESTAMP WHERE id = ?',
+    [existing.id]
+  );
   await audit.log(
     'Settings',
     'Modified',
@@ -186,7 +203,7 @@ router.post('/:id/license', authorizeRoles('super_admin'), async (req, res) => {
 });
 
 /** Revoke fixed-reader license slot (Super Admin) */
-router.delete('/:id/license', authorizeRoles('super_admin'), async (req, res) => {
+router.delete('/:id/license', requirePermission('license_issue'), async (req, res) => {
   const existing = await requireReader(req.params.id);
   await db.query('UPDATE readers SET license_issued_at = NULL WHERE id = ?', [existing.id]);
   await audit.log(

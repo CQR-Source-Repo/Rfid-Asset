@@ -51,8 +51,7 @@ function defaultFromDate() {
 
 export default function AuditLog() {
   const { currentUser } = useAuth();
-  const isPrivileged =
-    currentUser?.profile_type === 'super_admin' || currentUser?.profile_type === 'admin';
+  const isPrivileged = true;
   const [logs, setLogs] = useState([]);
   const [total, setTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(1);

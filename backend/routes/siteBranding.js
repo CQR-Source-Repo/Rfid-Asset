@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const audit = require('../audit');
-const authorizeRoles = require('../middleware/authorizeRoles');
+const { requirePermission } = require('../middleware/requireAuthz');
 const { optionalBrandingUpload } = require('../middleware/optionalImageUpload');
 const {
   resolveBrandingFileOnUpdate,
@@ -60,7 +60,7 @@ async function getBranding(req, res) {
 /** Super admin — multipart: app_name, app_subtitle, theme, optional image/favicon, remove_* */
 router.put(
   '/',
-  authorizeRoles('super_admin'),
+  requirePermission('settings_manage'),
   optionalBrandingUpload(),
   async (req, res) => {
     const app_name = (req.body.app_name || '').trim();

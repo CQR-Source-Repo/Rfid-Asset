@@ -1,31 +1,44 @@
+const { loadUserAuthz } = require('../lib/userAuthz');
+
 /**
- * Role / profile_type guard. Use after verifyToken.
- *
- * @example
- * router.get('/admin-only', verifyToken, authorizeRoles('super_admin'), handler);
- * router.get('/staff', verifyToken, authorizeRoles('super_admin', 'admin'), handler);
+ * Role guard. Use after verifyToken.
+ * super_admin matches the Super Administrator role. admin matches Administrator
+ * and any custom role whose saved profile type is admin.
  */
 function authorizeRoles(...allowedRoles) {
   const allowed = new Set(allowedRoles);
 
-  return function roleGuard(req, res, next) {
-    if (!req.user) {
-      return res.status(401).json({
-        status: false,
-        message: 'Authentication required',
-      });
-    }
+  return async function roleGuard(req, res, next) {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          status: false,
+          message: 'Authentication required',
+        });
+      }
 
-    // Prefer DB-backed authz when loaded — JWT profile_type can be stale after a role change.
-    const profileType = req.authz?.profileType || req.user.profile_type;
-    if (!allowed.has(profileType)) {
-      return res.status(403).json({
-        status: false,
-        message: 'Insufficient permissions for this resource',
-      });
-    }
+      if (!req.authz && req.user.id) {
+        req.authz = await loadUserAuthz(req.user.id);
+      }
 
-    return next();
+      const isSuper = Boolean(req.authz?.isSuperAdmin);
+      const profileType = req.authz?.profileType || req.user.profile_type;
+      const ok = (allowed.has('super_admin') && isSuper)
+        || (allowed.has('admin') && (isSuper || profileType === 'admin'))
+        || (allowed.has('normal') && profileType === 'normal')
+        || allowed.has(profileType);
+
+      if (!ok) {
+        return res.status(403).json({
+          status: false,
+          message: 'Insufficient permissions for this resource',
+        });
+      }
+
+      return next();
+    } catch (err) {
+      return next(err);
+    }
   };
 }
 

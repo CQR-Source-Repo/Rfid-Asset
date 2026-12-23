@@ -63,15 +63,32 @@ function isConfigured(row) {
   );
 }
 
-async function countAssets() {
-  const [[{ count }]] = await db.query('SELECT COUNT(*) AS count FROM assets');
+/** An asset counts toward the license only when it has a non-empty RFID value. */
+function isTaggedRfid(value) {
+  return value != null && String(value).trim() !== '';
+}
+
+/** +1 when an untagged asset receives an RFID value. Tag swaps and removals do not add a slot. */
+function taggedSlotsNeeded(previousTag, nextTag) {
+  return !isTaggedRfid(previousTag) && isTaggedRfid(nextTag) ? 1 : 0;
+}
+
+const TAGGED_ASSET_SQL = "rfid_tag IS NOT NULL AND TRIM(rfid_tag) <> ''";
+
+async function countAssets(conn = null) {
+  const q = conn || db;
+  const [[{ count }]] = await q.query(
+    `SELECT COUNT(*) AS count FROM assets WHERE ${TAGGED_ASSET_SQL}`
+  );
   return Number(count) || 0;
 }
 
 async function countLicensedHandheld() {
   try {
     const [[{ count }]] = await db.query(
-      'SELECT COUNT(*) AS count FROM handheld_devices WHERE license_issued_at IS NOT NULL'
+      `SELECT COUNT(*) AS count FROM handheld_devices
+       WHERE license_issued_at IS NOT NULL
+         AND (license_expires_at IS NULL OR license_expires_at >= CURDATE())`
     );
     return Number(count) || 0;
   } catch (err) {
@@ -106,7 +123,7 @@ function buildWarnings(row, usage) {
   if (row?.asset_limit != null && usage.asset_count >= row.asset_limit) {
     warnings.push({
       code: 'ASSET_LIMIT_REACHED',
-      message: `Asset limit reached (${usage.asset_count} / ${row.asset_limit}). New assets cannot be added until the limit is increased.`,
+      message: `Tagged asset limit reached (${usage.asset_count} / ${row.asset_limit}). Untagged assets can still be added. Assigning an RFID tag is blocked until the limit is increased.`,
     });
   }
   return warnings;
@@ -155,8 +172,8 @@ function assetLimitError(assetCount, assetLimit, requested) {
       status: false,
       code: ASSET_LICENSE_LIMIT,
       message: remaining === 0
-        ? `Asset license limit reached (${assetCount} / ${assetLimit}). Cannot add more assets.`
-        : `Asset license allows ${remaining} more asset(s) (limit ${assetLimit}). Requested ${requested}.`,
+        ? `Tagged asset license limit reached (${assetCount} / ${assetLimit}). Cannot tag more assets.`
+        : `Tagged asset license allows ${remaining} more tagged asset(s) (limit ${assetLimit}). Requested ${requested}.`,
       usage: {
         asset_count: assetCount,
         asset_limit: assetLimit,
@@ -192,8 +209,7 @@ async function assertCanCreateAssets(n = 1, conn = null) {
     } catch (err) {
       if (err.code !== 'ER_NO_SUCH_TABLE') throw err;
     }
-    const [[{ count: c }]] = await conn.query('SELECT COUNT(*) AS count FROM assets');
-    assetCount = Number(c) || 0;
+    assetCount = await countAssets(conn);
   } else {
     const usage = await getUsage();
     assetLimit = usage.asset_limit;
@@ -229,49 +245,11 @@ async function withLicenseLock(fn) {
   }
 }
 
-async function assertCanIssueHandheld(conn = null) {
-  if (conn) {
-    try {
-      await conn.query('SELECT id FROM site_license WHERE id = 1 FOR UPDATE');
-    } catch (err) {
-      if (err.code !== 'ER_NO_SUCH_TABLE') throw err;
-    }
-  }
-  const usage = await getUsage();
-  if (usage.max_handheld == null) return null;
-  if (usage.handheld_licensed >= usage.max_handheld) {
-    return {
-      status: 400,
-      body: {
-        status: false,
-        code: HANDHELD_SLOTS_FULL,
-        message: `Handheld license slots full (${usage.handheld_licensed} / ${usage.max_handheld})`,
-      },
-    };
-  }
+async function assertCanIssueHandheld() {
   return null;
 }
 
-async function assertCanIssueFixed(conn = null) {
-  if (conn) {
-    try {
-      await conn.query('SELECT id FROM site_license WHERE id = 1 FOR UPDATE');
-    } catch (err) {
-      if (err.code !== 'ER_NO_SUCH_TABLE') throw err;
-    }
-  }
-  const usage = await getUsage();
-  if (usage.max_fixed == null) return null;
-  if (usage.fixed_licensed >= usage.max_fixed) {
-    return {
-      status: 400,
-      body: {
-        status: false,
-        code: FIXED_SLOTS_FULL,
-        message: `Fixed reader license slots full (${usage.fixed_licensed} / ${usage.max_fixed})`,
-      },
-    };
-  }
+async function assertCanIssueFixed() {
   return null;
 }
 
@@ -301,4 +279,6 @@ module.exports = {
   withLicenseLock,
   softLicenseMeta,
   countAssets,
+  isTaggedRfid,
+  taggedSlotsNeeded,
 };

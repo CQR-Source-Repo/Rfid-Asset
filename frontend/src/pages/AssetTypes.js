@@ -11,6 +11,27 @@ import { resolveImageUrl } from '../utils/imageUrl';
 
 const ATTR_TYPES = ['string', 'double', 'date', 'list'];
 
+function ListDefaultSelect({ options, value, onChange }) {
+  const current = (options || []).includes(value) ? value : '';
+  return (
+    <select value={current} onChange={(e) => onChange(e.target.value)} style={{ maxWidth: 220 }}>
+      <option value="">Default (optional)</option>
+      {(options || []).map((option) => (
+        <option key={option} value={option}>{option}</option>
+      ))}
+    </select>
+  );
+}
+
+function withoutListOption(options, index, defaultValue) {
+  const removed = options[index];
+  const list_options = options.filter((_, i) => i !== index);
+  return {
+    list_options,
+    default_value: defaultValue === removed ? '' : defaultValue,
+  };
+}
+
 function matchesAssetTypeQuery(item, q) {
   if (!q) return true;
   const hay = [item.name || '', item.description || '', item.parent_name || ''].join(' ').toLowerCase();
@@ -145,7 +166,7 @@ function AttributeRow({ attr, typeId, onSaved, onRequestDelete, showInfo, canMod
     onRequestDelete();
   };
   const addOption = () => { if (newOption.trim()) { setForm({ ...form, list_options: [...form.list_options, newOption.trim()] }); setNewOption(''); } };
-  const removeOption = (i) => setForm({ ...form, list_options: form.list_options.filter((_, idx) => idx !== i) });
+  const removeOption = (i) => setForm({ ...form, ...withoutListOption(form.list_options, i, form.default_value) });
 
   if (!editing) return (
     <div className="attr-row">
@@ -182,6 +203,11 @@ function AttributeRow({ attr, typeId, onSaved, onRequestDelete, showInfo, canMod
             <input value={newOption} onChange={e => setNewOption(e.target.value)} placeholder="Add option..." onKeyDown={e => e.key === 'Enter' && addOption()} />
             <button className="btn btn-secondary btn-sm" onClick={addOption}>Add</button>
           </div>
+          <ListDefaultSelect
+            options={form.list_options}
+            value={form.default_value}
+            onChange={(default_value) => setForm({ ...form, default_value })}
+          />
         </div>
       )}
       <div className="attr-actions">
@@ -200,7 +226,7 @@ function AddAttributeForm({ typeId, onSaved, showInfo }) {
   const { showToast } = useToast();
 
   const addOption = () => { if (newOption.trim()) { setForm({ ...form, list_options: [...form.list_options, newOption.trim()] }); setNewOption(''); } };
-  const removeOption = (i) => setForm({ ...form, list_options: form.list_options.filter((_, idx) => idx !== i) });
+  const removeOption = (i) => setForm({ ...form, ...withoutListOption(form.list_options, i, form.default_value) });
   const save = async () => {
     if (!form.name.trim()) {
       showInfo?.('Attribute name required', 'Please enter a name before saving.');
@@ -239,6 +265,11 @@ function AddAttributeForm({ typeId, onSaved, showInfo }) {
             <input value={newOption} onChange={e => setNewOption(e.target.value)} placeholder="Add option..." onKeyDown={e => e.key === 'Enter' && addOption()} />
             <button className="btn btn-secondary btn-sm" onClick={addOption}>Add</button>
           </div>
+          <ListDefaultSelect
+            options={form.list_options}
+            value={form.default_value}
+            onChange={(default_value) => setForm({ ...form, default_value })}
+          />
         </div>
       )}
       <div className="attr-actions">
@@ -512,7 +543,7 @@ function NewTypeAttributes({ value, onChange }) {
                   {o}
                   <button
                     type="button"
-                    onClick={() => update(i, { list_options: a.list_options.filter((_, x) => x !== oi) })}
+                    onClick={() => update(i, withoutListOption(a.list_options, oi, a.default_value))}
                   >×</button>
                 </span>
               ))}
@@ -525,6 +556,11 @@ function NewTypeAttributes({ value, onChange }) {
                 />
                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => addOption(i)}>Add</button>
               </div>
+              <ListDefaultSelect
+                options={a.list_options}
+                value={a.default_value}
+                onChange={(default_value) => update(i, { default_value })}
+              />
             </div>
           )}
         </div>

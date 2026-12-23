@@ -24,6 +24,20 @@ body { font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; background: var(
   flex-direction: column;
 }
 
+/* Roles: keep the list and editor in view; each panel scrolls on its own */
+.main-content:has(.roles-page) {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 20px 14px;
+}
+.main-content:has(.roles-page) > * {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 /* Profile: fit viewport — no main area scroll on desktop */
 .main-content:has(.profile-settings-page) {
   overflow: hidden;

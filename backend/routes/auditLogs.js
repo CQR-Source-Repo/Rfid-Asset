@@ -1,10 +1,10 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../db');
-const authorizeRoles = require('../middleware/authorizeRoles');
+const { requireTab } = require('../middleware/requireAuthz');
 
-// Audit log is admin / super_admin only (W-AUD-008)
-router.use(authorizeRoles('super_admin', 'admin'));
+// Audit log follows the role tab.
+router.use(requireTab('audit_log'));
 
 // Get audit logs with optional filters + pagination
 router.get('/', async (req, res, next) => {

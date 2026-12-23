@@ -7,6 +7,7 @@ const {
   assertRuleInScope,
   assertRulePayload,
 } = require('../lib/userAuthz');
+const { requirePermission } = require('../middleware/requireAuthz');
 
 const DURATION_ACTIONS = new Set(['stays_at', 'not_scanned', 'is_missing']);
 
@@ -114,7 +115,7 @@ router.get('/:id', async (req, res, next) => {
 });
 
 // Create rule
-router.post('/', async (req, res, next) => {
+router.post('/', requirePermission('rules_manage'), async (req, res, next) => {
   try {
     const {
       name, description, filter_type,
@@ -161,7 +162,7 @@ router.post('/', async (req, res, next) => {
 });
 
 // Update rule
-router.put('/:id', async (req, res, next) => {
+router.put('/:id', requirePermission('rules_manage'), async (req, res, next) => {
   try {
     const scopeErr = await assertRuleInScope(req.authz, res, req.params.id);
     if (scopeErr) return scopeErr;
@@ -212,7 +213,7 @@ router.put('/:id', async (req, res, next) => {
 });
 
 // Bulk Delete rules
-router.delete('/bulk', async (req, res, next) => {
+router.delete('/bulk', requirePermission('rules_manage'), async (req, res, next) => {
   try {
     const { ids } = req.body;
     if (!Array.isArray(ids) || !ids.length) {
@@ -239,7 +240,7 @@ router.delete('/bulk', async (req, res, next) => {
 });
 
 // Delete rule
-router.delete('/:id', async (req, res, next) => {
+router.delete('/:id', requirePermission('rules_manage'), async (req, res, next) => {
   try {
     const scopeErr = await assertRuleInScope(req.authz, res, req.params.id);
     if (scopeErr) return scopeErr;

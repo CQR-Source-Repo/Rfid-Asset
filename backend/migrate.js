@@ -56,6 +56,8 @@ const files = [
   '043_license_backfill_sessions.sql',
   '044_asset_inventory_pending.sql',
   '045_idle_timeout.sql',
+  '046_roles.js',
+  '047_handheld_license_requests.sql',
 ];
 
 /** MySQL errors that are safe to skip when re-running migrations. */

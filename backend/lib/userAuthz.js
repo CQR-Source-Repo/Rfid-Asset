@@ -14,6 +14,14 @@ const {
   filterEmbeddedAssetAttributes,
   getPrivilegedAttributeNameSet,
 } = require('./assetScope');
+const {
+  resolveRoleForUser,
+  accessFromRole,
+  flagsFromPermissions,
+  hasPermission,
+  hasTab,
+  profileTypeForRole,
+} = require('./roles');
 
 const MODIFY_FLAGS = {
   location: 'location_can_modify',
@@ -43,7 +51,12 @@ function isSuperAdmin(authz) {
 
 function canManageUsers(authz) {
   if (!authz) return false;
-  return authz.isSuperAdmin || authz.profileType === 'admin';
+  return authz.isSuperAdmin || hasPermission(authz, 'users_manage');
+}
+
+function canManageRoles(authz) {
+  if (!authz) return false;
+  return authz.isSuperAdmin || hasPermission(authz, 'roles_manage');
 }
 
 function canModify(authz, resource) {
@@ -400,19 +413,36 @@ function scopeAssetWhere(authz, alias = 'a', extraConditions = [], extraParams =
 async function loadUserAuthz(userId) {
   if (!userId) return null;
 
-  const [users] = await db.query(
-    `SELECT id, profile_type,
-      location_privileges, location_can_modify, location_can_delete,
-      location_type_privileges, location_type_can_modify, location_type_can_delete,
-      asset_type_privileges, asset_type_can_modify, asset_type_can_delete,
-      asset_privileges, asset_can_modify, asset_can_delete
-     FROM users WHERE id = ?`,
-    [userId]
-  );
+  let users;
+  try {
+    [users] = await db.query(
+      `SELECT id, profile_type, role_id,
+        location_privileges, location_can_modify, location_can_delete,
+        location_type_privileges, location_type_can_modify, location_type_can_delete,
+        asset_type_privileges, asset_type_can_modify, asset_type_can_delete,
+        asset_privileges, asset_can_modify, asset_can_delete
+       FROM users WHERE id = ?`,
+      [userId]
+    );
+  } catch (err) {
+    if (err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+    [users] = await db.query(
+      `SELECT id, profile_type,
+        location_privileges, location_can_modify, location_can_delete,
+        location_type_privileges, location_type_can_modify, location_type_can_delete,
+        asset_type_privileges, asset_type_can_modify, asset_type_can_delete,
+        asset_privileges, asset_can_modify, asset_can_delete
+       FROM users WHERE id = ?`,
+      [userId]
+    );
+  }
   if (!users.length) return null;
 
   const u = users[0];
-  const isSuperAdminUser = u.profile_type === 'super_admin';
+  const role = await resolveRoleForUser(u);
+  const access = accessFromRole(role);
+  const isSuperAdminUser = Boolean(role?.is_super_admin) || u.profile_type === 'super_admin';
+  const profileType = role ? profileTypeForRole(role) : u.profile_type;
 
   let locationIds = null;
   let typeIds = null;
@@ -425,22 +455,47 @@ async function loadUserAuthz(userId) {
 
   return {
     userId: u.id,
-    profileType: u.profile_type,
+    profileType,
+    roleId: role?.id || u.role_id || null,
+    roleName: role?.name || null,
     isSuperAdmin: isSuperAdminUser,
+    visibleTabs: isSuperAdminUser ? accessFromRole({ is_super_admin: 1 }).visibleTabs : access.visibleTabs,
+    permissions: isSuperAdminUser ? accessFromRole({ is_super_admin: 1 }).permissions : access.permissions,
     locationIds,
     locationTypeIds: isSuperAdminUser ? null : parsePriv(u.location_type_privileges),
     typeIds,
     attrFilters: isSuperAdminUser ? null : parseAssetPrivileges(u.asset_privileges),
-    flags: {
-      location_can_modify: Boolean(u.location_can_modify),
-      location_can_delete: Boolean(u.location_can_delete),
-      location_type_can_modify: Boolean(u.location_type_can_modify),
-      location_type_can_delete: Boolean(u.location_type_can_delete),
-      asset_type_can_modify: Boolean(u.asset_type_can_modify),
-      asset_type_can_delete: Boolean(u.asset_type_can_delete),
-      asset_can_modify: Boolean(u.asset_can_modify),
-      asset_can_delete: Boolean(u.asset_can_delete),
-    },
+    flags: flagsFromPermissions(access.permissions, isSuperAdminUser),
+  };
+}
+
+/** Public session fields, including role tabs and permissions. */
+async function toSessionUser(user) {
+  if (!user) return null;
+  const authz = await loadUserAuthz(user.id);
+  const flags = authz?.flags || {};
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    profile_type: authz?.profileType || user.profile_type,
+    role_id: authz?.roleId || user.role_id || null,
+    role_name: authz?.roleName || null,
+    is_super_admin: Boolean(authz?.isSuperAdmin),
+    permissions: authz?.permissions || {},
+    visible_tabs: authz?.visibleTabs || [],
+    location_privileges: user.location_privileges,
+    location_can_modify: Boolean(flags.location_can_modify),
+    location_can_delete: Boolean(flags.location_can_delete),
+    location_type_privileges: user.location_type_privileges,
+    location_type_can_modify: Boolean(flags.location_type_can_modify),
+    location_type_can_delete: Boolean(flags.location_type_can_delete),
+    asset_type_privileges: user.asset_type_privileges,
+    asset_type_can_modify: Boolean(flags.asset_type_can_modify),
+    asset_type_can_delete: Boolean(flags.asset_type_can_delete),
+    asset_privileges: user.asset_privileges,
+    asset_can_modify: Boolean(flags.asset_can_modify),
+    asset_can_delete: Boolean(flags.asset_can_delete),
   };
 }
 
@@ -461,11 +516,15 @@ module.exports = {
   getActorUserId,
   deny,
   loadUserAuthz,
+  toSessionUser,
   getUserAssetScope,
   isSuperAdmin,
   canManageUsers,
+  canManageRoles,
   canModify,
   canDelete,
+  hasPermission,
+  hasTab,
   locationAllowed,
   assetTypeAllowed,
   locationTypeAllowed,

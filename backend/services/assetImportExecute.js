@@ -1,9 +1,10 @@
 const {
   chunkArray,
   withTransaction,
-  parseListOptionValues,
+  parseListAttributeCell,
   mergeListOptionValues,
   ensureAttributeListOptions,
+  applyListAttributeDefault,
 } = require('../lib/importHelpers');
 const {
   RFID_TAG_MOVEMENT_NOTE,
@@ -11,7 +12,7 @@ const {
   isValidRfidTag,
   shouldLogRfidTagMovement,
 } = require('../lib/rfidMovements');
-const { assertCanCreateAssets } = require('../lib/siteLicense');
+const { assertCanCreateAssets, isTaggedRfid, taggedSlotsNeeded } = require('../lib/siteLicense');
 
 const ASSET_COLS =
   'asset_code, name, rfid_tag, tag_type_id, vendor_id, asset_type_id, current_location_id, status, description, asset_inventory_status';
@@ -120,10 +121,12 @@ async function ensureMissingAttributes(conn, attrState, rows) {
 
 /**
  * For list-typed attributes, persist dropdown options from import cells.
- * Cells may be a single choice ("yes") or a definition ("yes,no").
+ * Cells may be a single choice ("yes"), a definition ("yes,no"),
+ * or a definition with a default ("yes,no | yes").
  */
 async function ensureListOptionsFromImportRows(conn, attrState, rows) {
   const optionsByAttrId = new Map();
+  const defaultsByAttrId = new Map();
 
   for (const row of rows) {
     const typeId = row._typeId;
@@ -135,17 +138,25 @@ async function ensureListOptionsFromImportRows(conn, attrState, rows) {
       if (attrType !== 'list') continue;
       const attrId = meta?.id || getAttrId(attrState, typeId, attrName);
       if (!attrId) continue;
-      const cellOpts = parseListOptionValues(attrVal);
-      if (!cellOpts.length) continue;
-      optionsByAttrId.set(
-        attrId,
-        mergeListOptionValues(optionsByAttrId.get(attrId) || [], cellOpts)
-      );
+      const parsed = parseListAttributeCell(attrVal);
+      if (parsed.error) continue;
+      if (parsed.options.length) {
+        optionsByAttrId.set(
+          attrId,
+          mergeListOptionValues(optionsByAttrId.get(attrId) || [], parsed.options)
+        );
+      }
+      if (parsed.defaultValue && !defaultsByAttrId.has(attrId)) {
+        defaultsByAttrId.set(attrId, parsed.defaultValue);
+      }
     }
   }
 
   for (const [attrId, options] of optionsByAttrId) {
     await ensureAttributeListOptions(conn, attrId, options);
+  }
+  for (const [attrId, defaultValue] of defaultsByAttrId) {
+    await applyListAttributeDefault(conn, attrId, defaultValue);
   }
 }
 
@@ -176,19 +187,14 @@ function collectAttributePairs(rows, attrState, assetIdForRow) {
         meta?.attr_type || (row.attrTypes && row.attrTypes[attrName]) || null;
 
       if (attrType === 'list') {
-        const opts = parseListOptionValues(attrVal);
+        const parsed = parseListAttributeCell(attrVal);
         // "yes,no" → create dropdown options; still write a value row so the
-        // Attributes tab shows the field (empty until the user picks one).
-        if (opts.length > 1) {
+        // Attributes tab shows the field. "yes,no | yes" stores the default.
+        if (parsed.error || !parsed.selectedValue) {
           pairs.push([assetId, attrId, '']);
           continue;
         }
-        if (opts.length === 1) {
-          pairs.push([assetId, attrId, opts[0]]);
-          continue;
-        }
-        // Empty list cell — still attach the attribute to the asset.
-        pairs.push([assetId, attrId, '']);
+        pairs.push([assetId, attrId, parsed.selectedValue]);
         continue;
       }
 
@@ -348,10 +354,35 @@ async function executeAssetChunk(conn, rows, attrState) {
 /**
  * Execute asset import in transactional chunks.
  */
+/** Newly tagged assets this import would add. Untagged inserts and tag removals do not consume a slot. */
+async function countNewTaggedSlots(db, rows) {
+  const valid = (rows || []).filter((r) => r && r._status !== 'error');
+  let net = 0;
+  const updateIds = [];
+  for (const row of valid) {
+    if (row._status === 'insert' && isTaggedRfid(row.rfid_tag)) net += 1;
+    if (row._status === 'update' && row._existingId) updateIds.push(row._existingId);
+  }
+  if (updateIds.length) {
+    const [existing] = await db.query(
+      `SELECT id, rfid_tag FROM assets WHERE id IN (${updateIds.map(() => '?').join(',')})`,
+      updateIds
+    );
+    const rfidById = new Map(existing.map((row) => [row.id, row.rfid_tag]));
+    for (const row of valid) {
+      if (row._status !== 'update' || !row._existingId) continue;
+      const previous = rfidById.get(row._existingId);
+      net += taggedSlotsNeeded(previous, row.rfid_tag);
+      if (isTaggedRfid(previous) && !isTaggedRfid(row.rfid_tag)) net -= 1;
+    }
+  }
+  return Math.max(0, net);
+}
+
 async function executeAssetsImport(db, rows) {
-  const insertCount = (rows || []).filter((r) => r && r._status === 'insert').length;
-  if (insertCount > 0) {
-    const licenseErr = await assertCanCreateAssets(insertCount);
+  const taggedSlots = await countNewTaggedSlots(db, rows);
+  if (taggedSlots > 0) {
+    const licenseErr = await assertCanCreateAssets(taggedSlots);
     if (licenseErr) {
       const err = new Error(licenseErr.body.message);
       err.status = licenseErr.status;

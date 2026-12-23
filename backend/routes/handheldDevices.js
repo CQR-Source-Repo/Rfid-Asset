@@ -2,8 +2,8 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const audit = require('../audit');
-const authorizeRoles = require('../middleware/authorizeRoles');
-const { assertCanIssueHandheld, withLicenseLock } = require('../lib/siteLicense');
+const { requirePermission } = require('../middleware/requireAuthz');
+const { isHandheldLicensed, licenseExpiry } = require('../lib/handheldLicense');
 
 function parseAttributeIds(body) {
   const raw = body?.attribute_ids ?? body?.attributeIds;
@@ -13,7 +13,7 @@ function parseAttributeIds(body) {
 
 async function getDeviceById(id) {
   const [rows] = await db.query(
-    `SELECT id, name, description, platform, is_active, license_issued_at, created_at
+    `SELECT id, name, description, platform, is_active, device_uid, license_issued_at, license_expires_at, created_at
      FROM handheld_devices WHERE id = ? LIMIT 1`,
     [id]
   );
@@ -61,14 +61,19 @@ async function getDefaultAttributeIds() {
 router.get('/', async (req, res, next) => {
   try {
     const [rows] = await db.query(
-      `SELECT d.id, d.name, d.description, d.platform, d.is_active, d.license_issued_at, d.created_at,
+      `SELECT d.id, d.name, d.description, d.platform, d.is_active, d.device_uid,
+              d.license_issued_at, d.license_expires_at, d.created_at,
               COUNT(hda.attribute_id) AS mapped_attribute_count
        FROM handheld_devices d
        LEFT JOIN handheld_device_attributes hda ON hda.device_id = d.id
        GROUP BY d.id
        ORDER BY d.name ASC`
     );
-    res.json(rows);
+    res.json(rows.map((row) => ({
+      ...row,
+      license_expires_at: licenseExpiry(row),
+      licensed: isHandheldLicensed(row),
+    })));
   } catch (err) {
     next(err);
   }
@@ -132,7 +137,7 @@ router.get('/:id/attributes', async (req, res, next) => {
 });
 
 // CREATE device
-router.post('/', async (req, res, next) => {
+router.post('/', requirePermission('readers_manage'), async (req, res, next) => {
   try {
     const name = (req.body.name || '').trim();
     const description = req.body.description || null;
@@ -179,7 +184,7 @@ router.post('/', async (req, res, next) => {
 });
 
 // UPDATE device
-router.put('/:id', async (req, res, next) => {
+router.put('/:id', requirePermission('readers_manage'), async (req, res, next) => {
   try {
     const device = await getDeviceById(req.params.id);
     if (!device) return res.status(404).json({ message: 'Device not found' });
@@ -215,7 +220,7 @@ router.put('/:id', async (req, res, next) => {
 });
 
 // REPLACE attribute mappings only
-router.put('/:id/attributes', async (req, res, next) => {
+router.put('/:id/attributes', requirePermission('readers_manage'), async (req, res, next) => {
   try {
     const device = await getDeviceById(req.params.id);
     if (!device) return res.status(404).json({ message: 'Device not found' });
@@ -257,8 +262,42 @@ router.put('/:id/attributes', async (req, res, next) => {
   }
 });
 
+// DELETE selected devices in one query
+router.delete('/bulk', requirePermission('readers_manage'), async (req, res, next) => {
+  try {
+    const raw = req.body?.ids;
+    if (!Array.isArray(raw) || !raw.length) {
+      return res.status(400).json({ message: 'ids array is required' });
+    }
+    const ids = [...new Set(raw.map((id) => parseInt(id, 10)).filter((id) => Number.isInteger(id) && id > 0))];
+    if (!ids.length) return res.status(400).json({ message: 'ids array is required' });
+
+    const placeholders = ids.map(() => '?').join(',');
+    const [rows] = await db.query(
+      `SELECT id, name FROM handheld_devices WHERE id IN (${placeholders})`,
+      ids
+    );
+    if (!rows.length) return res.status(404).json({ message: 'Device not found' });
+
+    await db.query(`DELETE FROM handheld_devices WHERE id IN (${placeholders})`, ids);
+    const names = rows.map((row) => row.name);
+    await audit.log(
+      'Handheld',
+      'Deleted',
+      names.length === 1
+        ? `Handheld device "${names[0]}" was deleted`
+        : `${names.length} handheld devices were deleted: ${names.join(', ')}`,
+      req.auditUser,
+      req.auditUserId
+    );
+    res.json({ message: `${rows.length} device(s) deleted`, deleted: rows.length });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // DELETE device
-router.delete('/:id', async (req, res, next) => {
+router.delete('/:id', requirePermission('readers_manage'), async (req, res, next) => {
   try {
     const device = await getDeviceById(req.params.id);
     if (!device) return res.status(404).json({ message: 'Device not found' });
@@ -271,79 +310,17 @@ router.delete('/:id', async (req, res, next) => {
   }
 });
 
-/** Issue a handheld license slot (Super Admin) */
-router.post('/:id/license', authorizeRoles('super_admin'), async (req, res, next) => {
-  try {
-    const device = await getDeviceById(req.params.id);
-    if (!device) return res.status(404).json({ message: 'Device not found' });
-    if (device.license_issued_at) {
-      return res.json({
-        message: 'Already licensed',
-        id: device.id,
-        license_issued_at: device.license_issued_at,
-        licensed: true,
-      });
-    }
-    let updated;
-    try {
-      updated = await withLicenseLock(async (conn) => {
-        const slotErr = await assertCanIssueHandheld(conn);
-        if (slotErr) {
-          const e = new Error(slotErr.body?.message || 'Handheld slots full');
-          e.slotErr = slotErr;
-          throw e;
-        }
-        await conn.query(
-          'UPDATE handheld_devices SET license_issued_at = CURRENT_TIMESTAMP WHERE id = ?',
-          [device.id]
-        );
-        const [rows] = await conn.query(
-          `SELECT id, name, description, platform, is_active, license_issued_at, created_at
-           FROM handheld_devices WHERE id = ? LIMIT 1`,
-          [device.id]
-        );
-        return rows[0];
-      });
-    } catch (e) {
-      if (e.slotErr) return res.status(e.slotErr.status).json(e.slotErr.body);
-      throw e;
-    }
-    await audit.log(
-      'Handheld',
-      'Modified',
-      `License issued for handheld "${device.name}"`,
-      req.auditUser,
-      req.auditUserId
-    );
-    res.json({
-      message: 'License issued',
-      id: updated.id,
-      license_issued_at: updated.license_issued_at,
-      licensed: true,
-    });
-  } catch (err) {
-    next(err);
-  }
+/** Handheld licenses are requested by Android and approved on the License page. */
+router.post('/:id/license', requirePermission('license_issue'), (req, res) => {
+  res.status(410).json({
+    message: 'Handheld licenses are approved on the License page after the device requests one.',
+  });
 });
 
-/** Revoke handheld license slot (Super Admin) */
-router.delete('/:id/license', authorizeRoles('super_admin'), async (req, res, next) => {
-  try {
-    const device = await getDeviceById(req.params.id);
-    if (!device) return res.status(404).json({ message: 'Device not found' });
-
-    await db.query('UPDATE handheld_devices SET license_issued_at = NULL WHERE id = ?', [device.id]);
-    await audit.log(
-      'Handheld',
-      'Modified',
-      `License revoked for handheld "${device.name}"`,
-      req.auditUser,
-      req.auditUserId
-    );
-    res.json({ message: 'License revoked', id: device.id, license_issued_at: null, licensed: false });
-  } catch (err) {
-    next(err);
-  }
+router.delete('/:id/license', requirePermission('license_issue'), (req, res) => {
+  res.status(410).json({
+    message: 'Revoke a handheld license from the License page.',
+  });
 });
 
 module.exports = router;

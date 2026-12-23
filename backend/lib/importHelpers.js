@@ -247,9 +247,9 @@ async function withTransaction(pool, fn) {
 }
 
 /**
- * Split a list-attribute cell (e.g. "yes,no") into ordered, de-duplicated option values.
+ * Split a comma-separated option list into ordered, de-duplicated values.
  */
-function parseListOptionValues(raw) {
+function splitListOptions(raw) {
   if (raw == null) return [];
   const text = String(raw).trim();
   if (!text) return [];
@@ -264,6 +264,98 @@ function parseListOptionValues(raw) {
     out.push(value);
   }
   return out;
+}
+
+/**
+ * Parse a list-attribute cell.
+ * "yes"          → selected value yes
+ * "yes,no"       → options yes, no
+ * "yes,no | yes" → options yes, no, default yes
+ */
+function parseListAttributeCell(raw) {
+  const empty = {
+    options: [],
+    defaultValue: null,
+    selectedValue: null,
+    error: null,
+  };
+  if (raw == null) return empty;
+  const text = String(raw).trim();
+  if (!text) return empty;
+
+  const pipe = text.indexOf('|');
+  let optionsText = text;
+  let defaultRaw = null;
+  if (pipe !== -1) {
+    if (text.indexOf('|', pipe + 1) !== -1) {
+      return { ...empty, error: 'Use one "|" in a list value, for example yes,no | yes' };
+    }
+    optionsText = text.slice(0, pipe).trim();
+    defaultRaw = text.slice(pipe + 1).trim();
+    if (!optionsText) {
+      return { ...empty, error: 'List options are required before "|"' };
+    }
+    if (!defaultRaw) {
+      return { ...empty, error: 'List default is required after "|"' };
+    }
+  }
+
+  const options = splitListOptions(optionsText);
+  if (defaultRaw && !options.length) {
+    return { ...empty, error: 'List options are required before "|"' };
+  }
+
+  let defaultValue = null;
+  if (defaultRaw) {
+    const hit = options.find((option) => option.toLowerCase() === defaultRaw.toLowerCase());
+    if (!hit) {
+      return {
+        options,
+        defaultValue: null,
+        selectedValue: null,
+        error: `List default "${defaultRaw}" must match one of the options`,
+      };
+    }
+    defaultValue = hit;
+  }
+
+  const selectedValue = defaultValue || (pipe === -1 && options.length === 1 ? options[0] : null);
+  return { options, defaultValue, selectedValue, error: null };
+}
+
+/**
+ * Split a list-attribute cell (e.g. "yes,no" or "yes,no | yes") into option values.
+ */
+function parseListOptionValues(raw) {
+  return parseListAttributeCell(raw).options;
+}
+
+/** Check every list cell on an import row. Returns error messages. */
+function listAttributeCellErrors(attributes, attrTypes, resolveType) {
+  const errors = [];
+  if (!attributes || typeof attributes !== 'object') return errors;
+  for (const [attrName, rawVal] of Object.entries(attributes)) {
+    const attrType = resolveType
+      ? resolveType(attrName)
+      : attrTypes?.[attrName];
+    if (attrType !== 'list') continue;
+    if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') continue;
+    const parsed = parseListAttributeCell(rawVal);
+    if (parsed.error) errors.push(`${attrName}: ${parsed.error}`);
+  }
+  return errors;
+}
+
+/** Set a list default only when the attribute does not already have one. */
+async function applyListAttributeDefault(conn, attributeId, defaultValue) {
+  const value = defaultValue == null ? '' : String(defaultValue).trim();
+  if (!attributeId || !value) return;
+  await conn.query(
+    `UPDATE asset_type_attributes
+     SET default_value = ?
+     WHERE id = ? AND (default_value IS NULL OR TRIM(default_value) = '')`,
+    [value, attributeId]
+  );
 }
 
 /** Merge option lists, preserving first-seen casing/order. */

@@ -2,6 +2,7 @@ const express = require('express');
 const router  = express.Router();
 const db      = require('../db');
 const audit   = require('../audit');
+const { requirePermission } = require('../middleware/requireAuthz');
 
 function validateVendorContact({ email, phone, website }) {
   const errors = [];
@@ -36,7 +37,7 @@ router.get('/:id', async (req, res) => {
 });
 
 // POST create
-router.post('/', async (req, res) => {
+router.post('/', requirePermission('vendors_manage'), async (req, res) => {
   const { name, contact, email, phone, website, description } = req.body;
   if (!name?.trim()) return res.status(400).json({ message: 'Name is required' });
 
@@ -55,7 +56,7 @@ router.post('/', async (req, res) => {
 });
 
 // PUT update
-router.put('/:id', async (req, res) => {
+router.put('/:id', requirePermission('vendors_manage'), async (req, res) => {
   const { name, contact, email, phone, website, description } = req.body;
   if (!name?.trim()) return res.status(400).json({ message: 'Name is required' });
 
@@ -76,7 +77,7 @@ router.put('/:id', async (req, res) => {
 });
 
 // BULK DELETE
-router.delete('/bulk', async (req, res, next) => {
+router.delete('/bulk', requirePermission('vendors_manage'), async (req, res, next) => {
   try {
     const { ids } = req.body;
     if (!Array.isArray(ids) || !ids.length)
@@ -94,7 +95,7 @@ router.delete('/bulk', async (req, res, next) => {
 });
 
 // DELETE
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', requirePermission('vendors_manage'), async (req, res) => {
   const [rows] = await db.query('SELECT name FROM vendors WHERE id = ?', [req.params.id]);
   if (!rows.length) return res.status(404).json({ message: 'Not found' });
   await db.query('DELETE FROM vendors WHERE id = ?', [req.params.id]);

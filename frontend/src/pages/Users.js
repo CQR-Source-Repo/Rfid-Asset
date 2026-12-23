@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import api, { getAttributeList, getAttributes } from '../api';
+import api, { getAttributeList, getAttributes, getRoles } from '../api';
 import { toastApiFailure } from '../apiErrorHandling';
 import { useToast } from '../Toast';
 import { useAuth } from '../AuthContext';
 import ConfirmModal from '../components/ConfirmModal';
 import { formatDateTime } from '../utils/dateFormat';
+import { canManageUsers, isSuperAdmin } from '../access';
 
 const PROFILE_LABELS = {
   super_admin: 'Super Administrator',
@@ -644,92 +645,32 @@ function AssetPrivilegePicker({ current, onClose, onSave, assetTypes = [] }) {
 }
 
 // ── User Form ──────────────────────────────────────────────────
-function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
+function UserForm({ user, locations, assetTypes, roles = [], onClose, onSaved }) {
   const { showToast } = useToast();
   const { currentUser, applySessionUpdate } = useAuth();
   const isEdit = !!user;
-  const initialProfileType = user?.profile_type || 'admin';
-  const initialReadOnly = initialProfileType === 'normal';
-  /** New users default to Administrator with modify/delete enabled on all privilege scopes. */
-  const defaultPrivilegeActions = !user && !initialReadOnly;
+  const defaultRoleId = user?.role_id
+    || roles.find((r) => r.role_key === 'admin')?.id
+    || roles[0]?.id
+    || '';
   const [form, setForm] = useState({
     username: user?.username || '',
     email: user?.email || '',
-    profile_type: initialProfileType,
+    role_id: defaultRoleId,
     password: '',
     confirm_password: '',
     location_privileges: parsePriv(user?.location_privileges),
-    location_can_modify: defaultPrivilegeActions || (!initialReadOnly && user?.location_can_modify !== 0),
-    location_can_delete: defaultPrivilegeActions || (!initialReadOnly && user?.location_can_delete !== 0),
     asset_type_privileges: parsePriv(user?.asset_type_privileges),
-    asset_type_can_modify: defaultPrivilegeActions || (!initialReadOnly && user?.asset_type_can_modify !== 0),
-    asset_type_can_delete: defaultPrivilegeActions || (!initialReadOnly && user?.asset_type_can_delete !== 0),
     asset_privileges: user?.asset_privileges ? (typeof user.asset_privileges === 'string' ? JSON.parse(user.asset_privileges) : user.asset_privileges) : null,
-    asset_can_modify: defaultPrivilegeActions || (!initialReadOnly && user?.asset_can_modify !== 0),
-    asset_can_delete: defaultPrivilegeActions || (!initialReadOnly && user?.asset_can_delete !== 0),
   });
   const [errors, setErrors] = useState({});
   const [showLocPicker, setShowLocPicker] = useState(false);
   const [showAssetTypePicker, setShowAssetTypePicker] = useState(false);
   const [assetPrivPicker, setAssetPrivPicker] = useState(false);
 
-  const isReadOnlyProfile = form.profile_type === 'normal';
-
-  const fullPrivilegeActions = {
-    location_can_modify: true,
-    location_can_delete: true,
-    asset_type_can_modify: true,
-    asset_type_can_delete: true,
-    asset_can_modify: true,
-    asset_can_delete: true,
-  };
-
-  const handleProfileTypeChange = (profileType) => {
-    if (profileType === 'normal') {
-      setForm((f) => ({
-        ...f,
-        profile_type: profileType,
-        location_can_modify: false,
-        location_can_delete: false,
-        asset_type_can_modify: false,
-        asset_type_can_delete: false,
-        asset_can_modify: false,
-        asset_can_delete: false,
-      }));
-      return;
-    }
-    setForm((f) => ({
-      ...f,
-      profile_type: profileType,
-      ...(f.profile_type === 'normal' ? fullPrivilegeActions : {}),
-    }));
-  };
-
-  const PrivilegeModifyDelete = ({ modifyKey, deleteKey }) => {
-    if (isReadOnlyProfile) return null;
-    return (
-      <>
-        <label className="user-priv-action-label">
-          <input
-            type="checkbox"
-            checked={form[modifyKey]}
-            onChange={(e) => setForm({ ...form, [modifyKey]: e.target.checked })}
-          />
-          Modify
-        </label>
-        <label className="user-priv-action-label">
-          <input
-            type="checkbox"
-            checked={form[deleteKey]}
-            onChange={(e) => setForm({ ...form, [deleteKey]: e.target.checked })}
-          />
-          Delete
-        </label>
-      </>
-    );
-  };
-
+  const selectedRole = roles.find((r) => Number(r.id) === Number(form.role_id));
   const isEditingSelf = isEdit && Number(user?.id) === Number(currentUser?.id);
+  const assignableRoles = roles.filter((r) => !r.is_super_admin || isSuperAdmin(currentUser));
 
   const validate = () => {
     const e = {};
@@ -753,16 +694,12 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
 
   const save = async () => {
     if (!validate()) return;
-    const payload = { ...form, email: form.email.trim() };
+    const payload = { ...form, email: form.email.trim(), role_id: Number(form.role_id) };
     delete payload.confirm_password;
     if (!payload.password) delete payload.password;
-    if (payload.profile_type === 'normal') {
-      payload.location_can_modify = false;
-      payload.location_can_delete = false;
-      payload.asset_type_can_modify = false;
-      payload.asset_type_can_delete = false;
-      payload.asset_can_modify = false;
-      payload.asset_can_delete = false;
+    if (!payload.role_id) {
+      setErrors({ submit: 'Role is required' });
+      return;
     }
     try {
       if (isEdit) {
@@ -890,23 +827,26 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
             </div>
           </div>
 
-          {/* Profile Type */}
+          {/* Role */}
           <div className="form-row">
-            <label>Profile Type <span className="required">*</span></label>
+            <label>Role <span className="required">*</span></label>
             <div className="field-wrap">
               <select
-                value={form.profile_type}
-                onChange={e => handleProfileTypeChange(e.target.value)}
+                value={form.role_id}
+                onChange={e => setForm({ ...form, role_id: e.target.value })}
                 disabled={isEditingSelf}
               >
-                <option value="super_admin">Super Administrator</option>
-                <option value="admin">Administrator</option>
-                <option value="normal">Normal</option>
+                <option value="">Select role</option>
+                {assignableRoles.map((role) => (
+                  <option key={role.id} value={role.id}>{role.name}</option>
+                ))}
               </select>
               <span style={{ fontSize: 12, color: '#888', marginTop: 4 }}>
                 {isEditingSelf
-                  ? 'You cannot change your own profile type'
-                  : PROFILE_DESC[form.profile_type]}
+                  ? 'You cannot change your own role'
+                  : selectedRole?.is_super_admin
+                    ? 'All permissions and every tab.'
+                    : 'Tabs and permissions come from this role. Location and asset limits stay on the user.'}
               </span>
             </div>
           </div>
@@ -958,7 +898,6 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
                   className="user-priv-picker-input"
                   onClick={() => setShowLocPicker(true)}
                 />
-                <PrivilegeModifyDelete modifyKey="location_can_modify" deleteKey="location_can_delete" />
               </div>
               {form.location_privileges && form.location_privileges.length > 0 && (
                 <div style={{ marginTop: 6, fontSize: 11.5, color: '#2563EB', background: '#eff6ff', padding: '4px 8px', borderRadius: 5 }}>
@@ -979,7 +918,6 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
                   className="user-priv-picker-input"
                   onClick={() => setShowAssetTypePicker(true)}
                 />
-                <PrivilegeModifyDelete modifyKey="asset_type_can_modify" deleteKey="asset_type_can_delete" />
               </div>
               {form.asset_type_privileges && form.asset_type_privileges.length > 0 && (
                 <div style={{ marginTop: 6, fontSize: 11.5, color: '#2563EB', background: '#eff6ff', padding: '4px 8px', borderRadius: 5 }}>
@@ -1000,7 +938,6 @@ function UserForm({ user, locations, assetTypes, onClose, onSaved }) {
                   className="user-priv-picker-input"
                 />
                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAssetPrivPicker(true)}>...</button>
-                <PrivilegeModifyDelete modifyKey="asset_can_modify" deleteKey="asset_can_delete" />
               </div>
             </div>
           </div>
@@ -1088,7 +1025,7 @@ function UserDetail({ user, locations, assetTypes, onEdit, onDelete, isSelf }) {
         {[
           { label: 'User Name', value: user.username },
           { label: 'Email', value: user.email || '—' },
-          { label: 'User Type', value: PROFILE_LABELS[user.profile_type] },
+          { label: 'Role', value: user.role_name || PROFILE_LABELS[user.profile_type] },
           { label: 'Last Logged', value: formatDateTime(user.last_logged_at) },
           { label: 'Location Privileges', value: privLabel(user.location_privileges, 'Any Location', locations) },
           { label: 'Asset Type Privileges', value: privLabel(user.asset_type_privileges, 'Any Asset Type', assetTypes) },
@@ -1122,9 +1059,10 @@ export default function Users() {
   const [myProfile, setMyProfile] = useState(null);
   const [userSearch, setUserSearch] = useState('');
   const [confirmDialog, setConfirmDialog] = useState(null);
+  const [roles, setRoles] = useState([]);
 
   const { currentUser } = useAuth();
-  const isSuperAdmin = currentUser?.profile_type === 'super_admin';
+  const manageUsers = canManageUsers(currentUser);
 
   const userSearchQuery = userSearch.trim().toLowerCase();
   const filteredUsers = useMemo(
@@ -1133,16 +1071,18 @@ export default function Users() {
   );
 
   useEffect(() => {
-    if (isSuperAdmin) {
+    if (manageUsers) {
       Promise.all([
         api.get('/users'),
         api.get('/locations', { params: { catalog: 1 } }),
         api.get('/asset-types', { params: { catalog: 1 } }),
-      ]).then(([u, l, at]) => {
+        getRoles().catch(() => ({ data: [] })),
+      ]).then(([u, l, at, r]) => {
         setUsers(asDataList(u.data));
         setMyProfile(null);
         setLocations(asDataList(l.data));
         setAssetTypes(asDataList(at.data));
+        setRoles(asDataList(r.data));
       }).catch((e) => toastApiFailure(e, 'Users'));
     } else {
       Promise.all([
@@ -1159,18 +1099,20 @@ export default function Users() {
         setAssetTypes(asDataList(at.data));
       }).catch((e) => toastApiFailure(e, 'Users'));
     }
-  }, [isSuperAdmin, currentUser?.id]);
+  }, [manageUsers, currentUser?.id]);
 
   const reload = async () => {
     try {
-      const [u, l, at] = await Promise.all([
+      const [u, l, at, r] = await Promise.all([
         api.get('/users'),
         api.get('/locations', { params: { catalog: 1 } }),
         api.get('/asset-types', { params: { catalog: 1 } }),
+        getRoles().catch(() => ({ data: [] })),
       ]);
       setUsers(asDataList(u.data));
       setLocations(asDataList(l.data));
       setAssetTypes(asDataList(at.data));
+      setRoles(asDataList(r.data));
       if (selected) {
         const updated = u.data.find(x => x.id === selected.id);
         setSelected(updated || null);
@@ -1181,7 +1123,7 @@ export default function Users() {
   };
 
   const handleDelete = () => {
-    if (!selected || !isSuperAdmin) return;
+    if (!selected || !manageUsers) return;
     if (Number(selected.id) === Number(currentUser?.id)) {
       toastApiFailure({ response: { data: { message: 'You cannot delete your own account' } } }, 'Delete user');
       return;
@@ -1206,7 +1148,7 @@ export default function Users() {
   };
 
   // ── Non-super-admin: show ONLY their own profile, read-only ──
-  if (!isSuperAdmin) {
+  if (!manageUsers) {
     const privLabel = (val, allLabel, items) => formatPrivilegeNames(val, allLabel, items);
 
     return (
@@ -1220,7 +1162,7 @@ export default function Users() {
             {[
               { label: 'User Name',              value: myProfile.username },
               { label: 'Email',                  value: myProfile.email || '—' },
-              { label: 'Profile Type',           value: PROFILE_LABELS[myProfile.profile_type] },
+              { label: 'Role',                   value: myProfile.role_name || PROFILE_LABELS[myProfile.profile_type] },
               { label: 'Last Logged',            value: formatDateTime(myProfile.last_logged_at) },
               { label: 'Location Privileges',    value: privLabel(myProfile.location_privileges, 'Any Location', locations) },
               { label: 'Asset Type Privileges',  value: privLabel(myProfile.asset_type_privileges, 'Any Asset Type', assetTypes) },
@@ -1288,7 +1230,7 @@ export default function Users() {
               <div key={u.id} onClick={() => setSelected(u)}
                 style={{ padding: '9px 14px', cursor: 'pointer', fontSize: 14, background: selected?.id === u.id ? '#dbeafe' : 'inherit', color: selected?.id === u.id ? '#1d4ed8' : '#374151', fontWeight: selected?.id === u.id ? 600 : 400, borderBottom: '1px solid #f8fafc' }}>
                 {u.username}
-                <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400 }}>{PROFILE_LABELS[u.profile_type]}</div>
+                <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400 }}>{u.role_name || PROFILE_LABELS[u.profile_type]}</div>
               </div>
             ))}
             {users.length === 0 && <p style={{ color: '#aaa', padding: 12, fontSize: 13, margin: 0 }}>No users yet</p>}
@@ -1321,7 +1263,7 @@ export default function Users() {
       </div>
 
       {showForm && (
-        <UserForm user={editUser} locations={locations} assetTypes={assetTypes}
+        <UserForm user={editUser} locations={locations} assetTypes={assetTypes} roles={roles}
           onClose={() => setShowForm(false)}
           onSaved={() => { reload(); setShowForm(false); }} />
       )}

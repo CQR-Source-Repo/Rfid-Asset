@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../db');
+const { requirePermission } = require('../middleware/requireAuthz');
 
 // ── Helper: generate run code ──────────────────────────────────
 async function nextRunCode() {
@@ -39,7 +40,7 @@ router.get('/rules', async (req, res) => {
   res.json(rows);
 });
 
-router.post('/rules', async (req, res) => {
+router.post('/rules', requirePermission('depreciation_manage'), async (req, res) => {
   const { asset_type_id, method, useful_life_years, depreciation_rate, salvage_value, effective_from, stop_on_disposal, partial_year } = req.body;
   const rule_code = await nextRuleCode();
   const [result] = await db.query(
@@ -52,7 +53,7 @@ router.post('/rules', async (req, res) => {
   res.status(201).json({ id: result.insertId, rule_code });
 });
 
-router.put('/rules/:id', async (req, res) => {
+router.put('/rules/:id', requirePermission('depreciation_manage'), async (req, res) => {
   const { method, useful_life_years, depreciation_rate, salvage_value, effective_from, stop_on_disposal, partial_year, is_active } = req.body;
   await db.query(
     `UPDATE depreciation_rules SET method=?, useful_life_years=?, depreciation_rate=?, salvage_value=?, effective_from=?, stop_on_disposal=?, partial_year=?, is_active=? WHERE id=?`,
@@ -64,7 +65,7 @@ router.put('/rules/:id', async (req, res) => {
   res.json({ message: 'Updated' });
 });
 
-router.delete('/rules/:id', async (req, res) => {
+router.delete('/rules/:id', requirePermission('depreciation_manage'), async (req, res) => {
   const [[rule]] = await db.query('SELECT rule_code, asset_type_id FROM depreciation_rules WHERE id=?', [req.params.id]);
   await db.query('DELETE FROM depreciation_rules WHERE id=?', [req.params.id]);
   await db.query('INSERT INTO depreciation_audit (action, target, performed_by, details) VALUES (?,?,?,?)',
@@ -78,7 +79,7 @@ router.get('/financials/:asset_id', async (req, res) => {
   res.json(rows[0] || null);
 });
 
-router.post('/financials', async (req, res) => {
+router.post('/financials', requirePermission('depreciation_manage'), async (req, res) => {
   const { asset_id, purchase_cost, salvage_value, purchase_date } = req.body;
   await db.query(
     `INSERT INTO asset_financials (asset_id, purchase_cost, salvage_value, purchase_date, current_book_value)
@@ -91,7 +92,7 @@ router.post('/financials', async (req, res) => {
 });
 
 // ── BULK SET FINANCIALS for all assets of a type ──────────────
-router.post('/financials/bulk', async (req, res) => {
+router.post('/financials/bulk', requirePermission('depreciation_manage'), async (req, res) => {
   const { asset_type_id, purchase_cost, salvage_value, purchase_date } = req.body;
   const [assets] = await db.query('SELECT id FROM assets WHERE asset_type_id=?', [asset_type_id]);
   let count = 0;
@@ -107,7 +108,7 @@ router.post('/financials/bulk', async (req, res) => {
   }
   res.json({ updated: count });
 });
-router.post('/run-monthly', async (req, res) => {
+router.post('/run-monthly', requirePermission('depreciation_manage'), async (req, res) => {
   const { asset_type_id, run_date } = req.body;
   const runDate = run_date || new Date().toISOString().split('T')[0];
   const runCode = await nextRunCode();
@@ -223,7 +224,7 @@ router.get('/audit', async (req, res) => {
 });
 
 // ── CALCULATOR (no DB write) ───────────────────────────────────
-router.post('/calculate', async (req, res) => {
+router.post('/calculate', requirePermission('depreciation_manage'), async (req, res) => {
   const { purchase_cost, salvage_value, method, depreciation_rate, useful_life_years, project_years } = req.body;
   const cost = parseFloat(purchase_cost);
   const salvage = parseFloat(salvage_value || 0);

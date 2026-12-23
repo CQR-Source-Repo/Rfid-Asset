@@ -75,7 +75,8 @@ async function refreshAccessToken() {
 }
 
 function requestUsedCurrentAccessToken(config) {
-  const header = config?.headers?.Authorization || config?.headers?.authorization;
+  const header =
+    config?.headers?.Authorization || config?.headers?.authorization;
   const current = getAccessToken();
   if (!header || !current) return true;
   return String(header) === `Bearer ${current}`;
@@ -438,6 +439,8 @@ export const updateHandheldDevice = (id, data) =>
   api.put(`/handheld-devices/${id}`, data);
 export const deleteHandheldDevice = (id) =>
   api.delete(`/handheld-devices/${id}`);
+export const bulkDeleteHandheldDevices = (ids) =>
+  api.delete("/handheld-devices/bulk", { data: { ids } });
 export const getHandheldDeviceAttributes = (id) =>
   api.get(`/handheld-devices/${id}/attributes`);
 export const saveHandheldDeviceAttributes = (id, attributeIds) =>
@@ -454,6 +457,8 @@ export const getReaders = () => api.get("/readers");
 export const createReader = (data) => api.post("/readers", data);
 export const updateReader = (id, data) => api.put(`/readers/${id}`, data);
 export const deleteReader = (id) => api.delete(`/readers/${id}`);
+export const bulkDeleteReaders = (ids) =>
+  api.delete("/readers/bulk", { data: { ids } });
 /** Public site branding (logo, app name) — no auth required */
 export const getSiteBranding = () => authClient.get("/site-branding");
 
@@ -483,15 +488,30 @@ export const updateSiteBranding = (fields, imageFile, opts) =>
     },
   );
 
-/** Site license (asset limit, reader slots, expiry) */
+export const getRoles = () => api.get("/roles");
+export const getRoleCatalog = () => api.get("/roles/catalog");
+export const createRole = (data) => api.post("/roles", data);
+export const updateRole = (id, data) => api.put(`/roles/${id}`, data);
+export const deleteRole = (id) => api.delete(`/roles/${id}`);
+
+/** Site license (tagged-asset limit, reader slots, expiry) */
 export const getSiteLicense = () => api.get("/site-license");
 export const updateSiteLicense = (data) => api.put("/site-license", data);
 /** Idle logout timeout, in minutes. 0 turns idle logout off. */
 export const getSiteSettings = () => api.get("/site-settings");
 export const updateSiteSettings = (data) => api.put("/site-settings", data);
-export const issueHandheldLicense = (id) =>
-  api.post(`/handheld-devices/${id}/license`);
+export const getHandheldLicenseRequests = () =>
+  api.get("/site-license/handheld-requests");
+export const getHandheldLicenses = () => api.get("/site-license/handhelds");
+export const approveHandheldLicenseRequest = (id, expires_at) =>
+  api.post(`/site-license/handheld-requests/${id}/approve`, { expires_at });
+export const rejectHandheldLicenseRequest = (id) =>
+  api.post(`/site-license/handheld-requests/${id}/reject`);
+export const issueHandheldLicense = (id, expires_at) =>
+  api.post(`/site-license/handhelds/${id}/issue`, { expires_at });
+export const updateHandheldLicense = (id, expires_at) =>
+  api.put(`/site-license/handhelds/${id}`, { expires_at });
 export const revokeHandheldLicense = (id) =>
-  api.delete(`/handheld-devices/${id}/license`);
+  api.post(`/site-license/handhelds/${id}/revoke`);
 export const issueReaderLicense = (id) => api.post(`/readers/${id}/license`);
 export const revokeReaderLicense = (id) => api.delete(`/readers/${id}/license`);

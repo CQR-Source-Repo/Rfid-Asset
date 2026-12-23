@@ -1,4 +1,5 @@
 const db = require('../db');
+const { isHandheldLicensed, notLicensedPayload } = require('../lib/handheldLicense');
 
 function deny(res, code, message) {
   return res.status(403).json({ status: false, code, message });
@@ -24,18 +25,16 @@ async function requireDevice(req, res, next) {
     }
 
     const [devices] = await db.query(
-      'SELECT id, name, platform, license_issued_at FROM handheld_devices WHERE id = ? AND is_active = 1 LIMIT 1',
+      `SELECT id, name, platform, license_issued_at, license_expires_at
+       FROM handheld_devices WHERE id = ? AND is_active = 1 LIMIT 1`,
       [deviceId]
     );
     if (!devices.length) {
       return deny(res, 'DEVICE_NOT_REGISTERED', 'Device not registered');
     }
-    if (!devices[0].license_issued_at) {
-      return deny(
-        res,
-        'DEVICE_NOT_LICENSED',
-        'This handheld device does not have a license. Ask a Super Administrator to issue one.'
-      );
+    if (!isHandheldLicensed(devices[0])) {
+      const payload = notLicensedPayload(devices[0]);
+      return deny(res, payload.code, payload.message);
     }
 
     const [attrs] = await db.query(
@@ -52,6 +51,7 @@ async function requireDevice(req, res, next) {
       platform: devices[0].platform,
       licensed: true,
       licenseIssuedAt: devices[0].license_issued_at,
+      licenseExpiresAt: devices[0].license_expires_at,
       attributeNames: new Set(
         attrs.map((a) => String(a.name || '').trim().toLowerCase()).filter(Boolean)
       ),

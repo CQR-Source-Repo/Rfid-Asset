@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   getHandheldDevices,
   createHandheldDevice,
   updateHandheldDevice,
   deleteHandheldDevice,
+  bulkDeleteHandheldDevices,
   getHandheldDeviceAttributes,
   saveHandheldDeviceAttributes,
   getAttributeList,
@@ -11,9 +12,7 @@ import {
   createReader,
   updateReader,
   deleteReader,
-  getSiteLicense,
-  issueHandheldLicense,
-  revokeHandheldLicense,
+  bulkDeleteReaders,
   issueReaderLicense,
   revokeReaderLicense,
 } from '../api';
@@ -78,12 +77,43 @@ function DetailRows({ rows }) {
 
 function useIsAdmin() {
   const { currentUser } = useAuth();
-  return currentUser?.profile_type === 'super_admin' || currentUser?.profile_type === 'admin';
+  return Boolean(currentUser?.is_super_admin || currentUser?.permissions?.readers_manage || currentUser?.profile_type === 'admin' || currentUser?.profile_type === 'super_admin');
 }
 
 function useIsSuperAdmin() {
   const { currentUser } = useAuth();
-  return currentUser?.profile_type === 'super_admin';
+  return Boolean(currentUser?.is_super_admin || currentUser?.permissions?.license_issue || currentUser?.profile_type === 'super_admin');
+}
+
+function ReaderSelectBar({ noun, checkedCount, allChecked, someChecked, disabled, onToggleAll, onDelete, onClear }) {
+  const selectAllRef = useRef(null);
+
+  useEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = someChecked && !allChecked;
+  }, [someChecked, allChecked]);
+
+  return (
+    <>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderBottom: '1px solid #e2e8f0', background: '#fff' }}>
+        <input
+          ref={selectAllRef}
+          type="checkbox"
+          checked={allChecked}
+          disabled={disabled}
+          onChange={onToggleAll}
+          aria-label={`Select all ${noun}`}
+        />
+        <span style={{ fontSize: 12, color: '#64748b', fontWeight: 600 }}>Select all</span>
+      </div>
+      {checkedCount > 0 && (
+        <div className="master-list-bulk" role="status">
+          <span>{checkedCount} selected</span>
+          <button type="button" className="btn btn-danger btn-sm" onClick={onDelete}>Delete</button>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={onClear}>Clear</button>
+        </div>
+      )}
+    </>
+  );
 }
 
 function LicenseBadge({ licensed }) {
@@ -103,7 +133,13 @@ function LicenseBadge({ licensed }) {
 }
 
 function isHandheldLicensed(d) {
-  return Boolean(d?.license_issued_at);
+  if (typeof d?.licensed === 'boolean') return d.licensed;
+  if (!d?.license_issued_at) return false;
+  if (!d.license_expires_at) return true;
+  const expires = String(d.license_expires_at).slice(0, 10);
+  const today = new Date();
+  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  return expires >= todayStr;
 }
 
 function isReaderLicensed(r) {
@@ -114,26 +150,25 @@ function isReaderLicensed(r) {
 function HandheldDeviceList() {
   const [devices, setDevices] = useState([]);
   const [selected, setSelected] = useState(null);
+  const [checkedIds, setCheckedIds] = useState(() => new Set());
   const [search, setSearch] = useState('');
   const [modal, setModal] = useState(false);
   const [form, setForm] = useState({ name: '', description: '', is_active: true });
   const [errors, setErrors] = useState({});
   const [editing, setEditing] = useState(null);
   const [confirmDialog, setConfirmDialog] = useState(null);
-  const [licenseUsage, setLicenseUsage] = useState(null);
-  const [licenseBusy, setLicenseBusy] = useState(false);
   const { showToast } = useToast();
   const isAdmin = useIsAdmin();
-  const isSuperAdmin = useIsSuperAdmin();
 
   const load = async () => {
     try {
-      const [{ data }, lic] = await Promise.all([
-        getHandheldDevices(),
-        getSiteLicense().catch(() => ({ data: null })),
-      ]);
+      const { data } = await getHandheldDevices();
       setDevices(data);
-      setLicenseUsage(lic.data);
+      setCheckedIds((prev) => {
+        const ids = new Set(data.map((d) => d.id));
+        const next = new Set([...prev].filter((id) => ids.has(id)));
+        return next.size === prev.size ? prev : next;
+      });
       if (selected) {
         const updated = data.find((d) => d.id === selected.id);
         setSelected(updated || null);
@@ -144,29 +179,6 @@ function HandheldDeviceList() {
   };
 
   useEffect(() => { load(); }, []);
-
-  const handheldSlotsFull =
-    licenseUsage?.max_handheld != null
-    && (licenseUsage.handheld_licensed || 0) >= licenseUsage.max_handheld;
-
-  const toggleHandheldLicense = async (device) => {
-    if (!isSuperAdmin || !device) return;
-    setLicenseBusy(true);
-    try {
-      if (isHandheldLicensed(device)) {
-        await revokeHandheldLicense(device.id);
-        showToast('Handheld license revoked', 'success');
-      } else {
-        await issueHandheldLicense(device.id);
-        showToast('Handheld license issued', 'success');
-      }
-      await load();
-    } catch (e) {
-      toastApiFailure(e, 'Handheld license');
-    } finally {
-      setLicenseBusy(false);
-    }
-  };
 
   const query = search.trim().toLowerCase();
   const filtered = useMemo(() => {
@@ -239,6 +251,45 @@ function HandheldDeviceList() {
     }
   };
 
+  const visibleIds = filtered.map((d) => d.id);
+  const allChecked = visibleIds.length > 0 && visibleIds.every((id) => checkedIds.has(id));
+  const someChecked = visibleIds.some((id) => checkedIds.has(id));
+
+  const toggleChecked = (id) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleAll = () => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (allChecked) visibleIds.forEach((id) => next.delete(id));
+      else visibleIds.forEach((id) => next.add(id));
+      return next;
+    });
+  };
+
+  const deleteIds = async (ids) => {
+    try {
+      if (ids.length === 1) await deleteHandheldDevice(ids[0]);
+      else await bulkDeleteHandheldDevices(ids);
+      setCheckedIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
+      if (selected && ids.includes(selected.id)) setSelected(null);
+      await load();
+      showToast(ids.length === 1 ? 'Device deleted' : `${ids.length} devices deleted`, 'success');
+    } catch (e) {
+      toastApiFailure(e, ids.length === 1 ? 'Delete device' : 'Delete devices');
+    }
+  };
+
   const remove = (id) => {
     const item = devices.find((d) => d.id === id);
     setConfirmDialog({
@@ -247,16 +298,23 @@ function HandheldDeviceList() {
       subMessage: 'Attribute mappings for this device will also be removed.',
       confirmLabel: 'Delete',
       confirmStyle: 'danger',
-      onConfirm: async () => {
-        try {
-          await deleteHandheldDevice(id);
-          showToast('Device deleted', 'success');
-          if (selected?.id === id) setSelected(null);
-          load();
-        } catch (e) {
-          toastApiFailure(e, 'Delete device');
-        }
-      },
+      onConfirm: () => deleteIds([id]),
+    });
+  };
+
+  const removeSelected = () => {
+    const ids = [...checkedIds];
+    if (!ids.length) return;
+    const names = devices.filter((d) => checkedIds.has(d.id)).map((d) => d.name);
+    setConfirmDialog({
+      title: ids.length === 1 ? 'Delete Device' : 'Delete Devices',
+      message: ids.length === 1
+        ? `Are you sure you want to delete "${names[0]}"?`
+        : `Are you sure you want to delete ${ids.length} handheld devices?`,
+      subMessage: 'Attribute mappings for the selected devices will also be removed.',
+      confirmLabel: 'Delete',
+      confirmStyle: 'danger',
+      onConfirm: () => deleteIds(ids),
     });
   };
 
@@ -271,6 +329,18 @@ function HandheldDeviceList() {
             )}
           </div>
           <SearchBox value={search} onChange={setSearch} placeholder="Search devices…" />
+          {isAdmin && (
+            <ReaderSelectBar
+              noun="handheld devices"
+              checkedCount={checkedIds.size}
+              allChecked={allChecked}
+              someChecked={someChecked}
+              disabled={filtered.length === 0}
+              onToggleAll={toggleAll}
+              onDelete={removeSelected}
+              onClear={() => setCheckedIds(new Set())}
+            />
+          )}
           <div className="tree-container">
             {filtered.map((d) => (
               <div
@@ -283,17 +353,28 @@ function HandheldDeviceList() {
                   padding: '9px 14px',
                   cursor: 'pointer',
                   fontSize: 14,
-                  background: selected?.id === d.id ? '#dbeafe' : 'inherit',
+                  background: checkedIds.has(d.id) ? '#eff6ff' : selected?.id === d.id ? '#dbeafe' : 'inherit',
                   color: selected?.id === d.id ? '#1d4ed8' : '#374151',
                   fontWeight: selected?.id === d.id ? 600 : 400,
                   borderBottom: '1px solid #f8fafc',
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
-                  <span>{d.name}</span>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    {isAdmin && (
+                      <input
+                        type="checkbox"
+                        checked={checkedIds.has(d.id)}
+                        aria-label={`Select ${d.name}`}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleChecked(d.id)}
+                      />
+                    )}
+                    <span>{d.name}</span>
+                  </span>
                   <LicenseBadge licensed={isHandheldLicensed(d)} />
                 </div>
-                <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400 }}>
+                <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400, paddingLeft: isAdmin ? 24 : 0 }}>
                   {d.platform && `${d.platform} · `}
                   {d.mapped_attribute_count || 0} attribute{(d.mapped_attribute_count || 0) !== 1 ? 's' : ''} mapped
                   {!d.is_active && ' · Inactive'}
@@ -321,31 +402,15 @@ function HandheldDeviceList() {
                   { label: 'Platform', value: selected.platform || '—' },
                   { label: 'Status', value: selected.is_active ? 'Active' : 'Inactive' },
                   { label: 'License', value: <LicenseBadge licensed={isHandheldLicensed(selected)} /> },
+                  { label: 'License expiry', value: selected.license_expires_at ? String(selected.license_expires_at).slice(0, 10) : '—' },
                   { label: 'Mapped Attributes', value: String(selected.mapped_attribute_count || 0) },
                   { label: 'Created', value: formatDateTime(selected.created_at) },
                 ]}
               />
-              {(isAdmin || isSuperAdmin) && (
+              {isAdmin && (
                 <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 24, flexWrap: 'wrap' }}>
-                  {isSuperAdmin && (
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${isHandheldLicensed(selected) ? 'btn-secondary' : 'btn-primary'}`}
-                      disabled={licenseBusy || (!isHandheldLicensed(selected) && handheldSlotsFull)}
-                      title={!isHandheldLicensed(selected) && handheldSlotsFull ? 'Handheld license slots are full' : undefined}
-                      onClick={() => toggleHandheldLicense(selected)}
-                    >
-                      {licenseBusy
-                        ? 'Working…'
-                        : isHandheldLicensed(selected) ? 'Revoke license' : 'Issue license'}
-                    </button>
-                  )}
-                  {isAdmin && (
-                    <>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEdit(selected)}>Edit</button>
-                      <button type="button" className="btn btn-danger btn-sm" onClick={() => remove(selected.id)}>Delete</button>
-                    </>
-                  )}
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEdit(selected)}>Edit</button>
+                  <button type="button" className="btn btn-danger btn-sm" onClick={() => remove(selected.id)}>Delete</button>
                 </div>
               )}
             </div>
@@ -474,6 +539,7 @@ function StatusBadge({ status }) {
 function FixedReaderList() {
   const [readers, setReaders] = useState([]);
   const [selected, setSelected] = useState(null);
+  const [checkedIds, setCheckedIds] = useState(() => new Set());
   const [search, setSearch] = useState('');
   const [modal, setModal] = useState(false);
   const [form, setForm] = useState(EMPTY_READER_FORM);
@@ -481,7 +547,6 @@ function FixedReaderList() {
   const [editing, setEditing] = useState(null);
   const [saving, setSaving] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState(null);
-  const [licenseUsage, setLicenseUsage] = useState(null);
   const [licenseBusy, setLicenseBusy] = useState(false);
   const { showToast } = useToast();
   const isAdmin = useIsAdmin();
@@ -489,13 +554,14 @@ function FixedReaderList() {
 
   const load = async () => {
     try {
-      const [{ data: body }, lic] = await Promise.all([
-        getReaders(),
-        getSiteLicense().catch(() => ({ data: null })),
-      ]);
+      const { data: body } = await getReaders();
       const data = Array.isArray(body) ? body : body?.data?.readers || [];
       setReaders(data);
-      setLicenseUsage(lic.data);
+      setCheckedIds((prev) => {
+        const ids = new Set(data.map((r) => r.id));
+        const next = new Set([...prev].filter((id) => ids.has(id)));
+        return next.size === prev.size ? prev : next;
+      });
       setSelected((prev) => (prev ? data.find((r) => r.id === prev.id) || null : null));
     } catch (e) {
       toastApiFailure(e, 'Fixed readers');
@@ -505,10 +571,6 @@ function FixedReaderList() {
   useEffect(() => {
     load();
   }, []);
-
-  const fixedSlotsFull =
-    licenseUsage?.max_fixed != null
-    && (licenseUsage.fixed_licensed || 0) >= licenseUsage.max_fixed;
 
   const toggleReaderLicense = async (reader) => {
     if (!isSuperAdmin || !reader) return;
@@ -663,6 +725,45 @@ function FixedReaderList() {
     }
   };
 
+  const visibleIds = filtered.map((r) => r.id);
+  const allChecked = visibleIds.length > 0 && visibleIds.every((id) => checkedIds.has(id));
+  const someChecked = visibleIds.some((id) => checkedIds.has(id));
+
+  const toggleChecked = (id) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleAll = () => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (allChecked) visibleIds.forEach((id) => next.delete(id));
+      else visibleIds.forEach((id) => next.add(id));
+      return next;
+    });
+  };
+
+  const deleteIds = async (ids) => {
+    try {
+      if (ids.length === 1) await deleteReader(ids[0]);
+      else await bulkDeleteReaders(ids);
+      setCheckedIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
+      if (selected && ids.includes(selected.id)) setSelected(null);
+      await load();
+      showToast(ids.length === 1 ? 'Reader deleted' : `${ids.length} readers deleted`, 'success');
+    } catch (e) {
+      toastApiFailure(e, ids.length === 1 ? 'Delete reader' : 'Delete readers');
+    }
+  };
+
   const remove = (r) => {
     setConfirmDialog({
       title: 'Delete Reader',
@@ -670,16 +771,23 @@ function FixedReaderList() {
       subMessage: 'Antenna settings for this reader will also be removed.',
       confirmLabel: 'Delete',
       confirmStyle: 'danger',
-      onConfirm: async () => {
-        try {
-          await deleteReader(r.id);
-          showToast('Reader deleted', 'success');
-          if (selected?.id === r.id) setSelected(null);
-          load();
-        } catch (e) {
-          toastApiFailure(e, 'Delete reader');
-        }
-      },
+      onConfirm: () => deleteIds([r.id]),
+    });
+  };
+
+  const removeSelected = () => {
+    const ids = [...checkedIds];
+    if (!ids.length) return;
+    const names = readers.filter((r) => checkedIds.has(r.id)).map((r) => r.name);
+    setConfirmDialog({
+      title: ids.length === 1 ? 'Delete Reader' : 'Delete Readers',
+      message: ids.length === 1
+        ? `Are you sure you want to delete "${names[0]}"?`
+        : `Are you sure you want to delete ${ids.length} readers?`,
+      subMessage: 'Antenna settings for the selected readers will also be removed.',
+      confirmLabel: 'Delete',
+      confirmStyle: 'danger',
+      onConfirm: () => deleteIds(ids),
     });
   };
 
@@ -705,6 +813,18 @@ function FixedReaderList() {
             )}
           </div>
           <SearchBox value={search} onChange={setSearch} placeholder="Search readers…" />
+          {isAdmin && (
+            <ReaderSelectBar
+              noun="fixed readers"
+              checkedCount={checkedIds.size}
+              allChecked={allChecked}
+              someChecked={someChecked}
+              disabled={filtered.length === 0}
+              onToggleAll={toggleAll}
+              onDelete={removeSelected}
+              onClear={() => setCheckedIds(new Set())}
+            />
+          )}
           <div className="tree-container">
             {filtered.map((r) => (
               <div
@@ -717,20 +837,31 @@ function FixedReaderList() {
                   padding: '9px 14px',
                   cursor: 'pointer',
                   fontSize: 14,
-                  background: selected?.id === r.id ? '#dbeafe' : 'inherit',
+                  background: checkedIds.has(r.id) ? '#eff6ff' : selected?.id === r.id ? '#dbeafe' : 'inherit',
                   color: selected?.id === r.id ? '#1d4ed8' : '#374151',
                   fontWeight: selected?.id === r.id ? 600 : 400,
                   borderBottom: '1px solid #f8fafc',
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <span>{r.name}</span>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    {isAdmin && (
+                      <input
+                        type="checkbox"
+                        checked={checkedIds.has(r.id)}
+                        aria-label={`Select ${r.name}`}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleChecked(r.id)}
+                      />
+                    )}
+                    <span>{r.name}</span>
+                  </span>
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                     <LicenseBadge licensed={isReaderLicensed(r)} />
                     <StatusBadge status={r.connectionStatus} />
                   </div>
                 </div>
-                <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400 }}>
+                <div style={{ fontSize: 11, color: '#9ca3af', fontWeight: 400, paddingLeft: isAdmin ? 24 : 0 }}>
                   {r.readerType} · {r.ipAddress}:{r.port} · {r.mode}
                 </div>
               </div>
@@ -799,8 +930,7 @@ function FixedReaderList() {
                       <button
                         type="button"
                         className={`btn btn-sm ${isReaderLicensed(selected) ? 'btn-secondary' : 'btn-primary'}`}
-                        disabled={licenseBusy || (!isReaderLicensed(selected) && fixedSlotsFull)}
-                        title={!isReaderLicensed(selected) && fixedSlotsFull ? 'Fixed reader license slots are full' : undefined}
+                        disabled={licenseBusy}
                         onClick={() => toggleReaderLicense(selected)}
                       >
                         {licenseBusy
